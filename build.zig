@@ -59,6 +59,9 @@ fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimi
     kernel.root_module.addOptions("build_options", options);
     kernel.root_module.addImport("limine", limine);
     kernel.root_module.addImport("ubik", ubik);
+    if (arch == .x86_64) kernel.root_module.addAnonymousImport("init_elf", .{
+        .root_source_file = buildUserProgram(b).getEmittedBin(),
+    });
     kernel.pie = true;
 
     kernel.lto = .none;
@@ -69,6 +72,24 @@ fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimi
     kernel.setLinkerScript(b.path(concat(b, &[_][]const u8{ "kernel/linker-", @tagName(arch), ".ld" })));
 
     return kernel;
+}
+
+fn buildUserProgram(b: *std.Build) *std.Build.Step.Compile {
+    const program = b.addExecutable(.{
+        .name = "init.elf",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .freestanding, .abi = .none }),
+            .optimize = .small,
+            .pic = false,
+            .red_zone = false,
+            .stack_check = false,
+        }),
+    });
+    program.root_module.addAssemblyFile(b.path("user/init.S"));
+    program.setLinkerScript(b.path("user/linker.ld"));
+    program.bundle_compiler_rt = false;
+    return program;
 }
 
 fn buildSoftFloatRuntime(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
@@ -183,6 +204,15 @@ fn buildHostTests(b: *std.Build) void {
         }),
     });
     test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
+    const stack_tests = b.addTest(.{
+        .name = "user_stack_test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("kernel/user_stack.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(stack_tests).step);
     const ubik = b.createModule(.{
         .root_source_file = b.path("lib/ubik.zig"),
         .target = b.graph.host,
@@ -195,7 +225,7 @@ fn buildHostTests(b: *std.Build) void {
         .optimize = .debug,
         .omit_frame_pointer = false,
     });
-    for ([_][]const u8{ "kernel/lib/lock_test.zig", "kernel/mm/vmm_test.zig", "kernel/io_test.zig" }) |source| {
+    for ([_][]const u8{ "kernel/lib/lock_test.zig", "kernel/mm/vmm_test.zig", "kernel/io_test.zig", "kernel/elf_test.zig", "kernel/syscall_test.zig" }) |source| {
         const harness = b.createModule(.{
             .root_source_file = b.path(source),
             .target = b.graph.host,

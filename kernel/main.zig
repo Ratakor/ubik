@@ -4,7 +4,9 @@ const limine = @import("limine");
 const ubik = @import("ubik");
 pub const arch = @import("arch.zig").native;
 const debug = @import("debug.zig");
-const serial = @import("serial.zig");
+pub const serial = @import("serial.zig");
+const syscall = @import("syscall.zig");
+const userspace = @import("userspace.zig");
 const event = @import("event.zig");
 pub const pmm = @import("mm/pmm.zig");
 pub const vmm = @import("mm/vmm.zig");
@@ -85,8 +87,8 @@ export fn _start() noreturn {
     vmm.init();
     acpi.init();
 
-    // syscall.init(); // TODO
     sched.init();
+    syscall.init();
     smp.init();
     time.init();
 
@@ -110,10 +112,10 @@ fn main(_: ?*anyopaque) callconv(.c) void {
     // vfs.mount(vfs.root_node, null, "/", "tmpfs") catch unreachable;
 
     // TODO: pci
-    // TODO: basic syscalls
+    // TODO: expand the minimal serial write/yield/exit syscall interface
     // TODO: basic IPC
 
-    // TODO: start /bin/init
+    // TODO: load /bin/init from VFS instead of embedding the static image
 
     // move these to userspace
     // TODO: server with posix syscalls
@@ -131,7 +133,7 @@ fn main(_: ?*anyopaque) callconv(.c) void {
         boot_info.version,
     }) catch unreachable;
 
-    // DEBUG: for some reason the kernel hangs after creating some threads
+    // Exercise kernel-thread startup and automatic exit before userspace init.
     inline for (0..10) |i| {
         const thread = sched.Thread.initKernel(&dummy, null, 1) catch unreachable;
         thread.tid = i;
@@ -150,6 +152,12 @@ fn main(_: ?*anyopaque) callconv(.c) void {
     std.log.debug("cpu name: {s}", .{cpu_name_slice});
     arch.enableInterrupts();
 
+    const init = userspace.spawn(@embedFile("init_elf"), &.{"init"}, &.{"UBIK=1"}) catch |err|
+        std.debug.panic("Cannot start userspace init: {}", .{err});
+    const status = init.waitExited();
+    init.deinit() catch |err| std.debug.panic("Cannot reap init: {}", .{err});
+    std.log.info("init exited with status {d}", .{status});
+    if (status != 0) @panic("userspace init failed");
     sched.die();
 }
 

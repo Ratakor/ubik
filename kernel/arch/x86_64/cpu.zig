@@ -19,6 +19,7 @@ pub const CpuLocal = extern struct {
     lapic_id: u32,
     lapic_freq: u64,
     tss: gdt.TSS,
+    interrupt_stack: u64,
     tlb_shootdown_cr3: u64,
 
     cpu_model: u32,
@@ -35,18 +36,23 @@ pub const CpuLocal = extern struct {
 
         gdt.reload();
         idt.reload();
+        // An absent I/O bitmap denies every port to ring 3 (IOPL remains zero).
+        self.tss.iopb = @sizeOf(gdt.TSS);
         gdt.loadTSS(&self.tss);
 
         vmm.switchPageTable(vmm.kaddr_space.cr3());
 
         x86.wrmsr(.gs_base, @intFromPtr(self));
-        x86.wrmsr(.kernel_gs_base, @intFromPtr(self));
+        // SWAPGS exchanges the CPU pointer with the user GS base at ring boundaries.
+        x86.wrmsr(.kernel_gs_base, 0);
 
         const common_int_stack_phys = pmm.alloc(stack_pages, true) orelse unreachable;
         const common_int_stack = common_int_stack_phys + stack_size + vmm.hhdm_offset;
-        self.tss.rsp0 = common_int_stack;
-        // Page faults also need a valid IST before the first thread is selected.
-        self.tss.ist2 = common_int_stack;
+        self.interrupt_stack = common_int_stack;
+        self.tss.rsp0 = self.interrupt_stack;
+        // Keep all entry stacks valid before selection and during outgoing reclaim.
+        self.tss.ist2 = self.interrupt_stack;
+        self.tss.ist3 = self.interrupt_stack;
 
         const sched_stack_phys = pmm.alloc(stack_pages, true) orelse unreachable;
         const sched_stack = sched_stack_phys + stack_size + vmm.hhdm_offset;

@@ -9,6 +9,7 @@ pub const smp = if (@hasDecl(harness, "smp")) harness.smp else void;
 pub const sched = if (@hasDecl(harness, "sched")) harness.sched else void;
 pub const SpinLock = if (@hasDecl(harness, "SpinLock")) harness.SpinLock else void;
 pub const allocator = if (@hasDecl(harness, "allocator")) harness.allocator else void;
+pub const serial = if (@hasDecl(harness, "serial")) harness.serial else void;
 pub const term = if (@hasDecl(harness, "term")) harness.term else void;
 pub const time = if (@hasDecl(harness, "time")) harness.time else void;
 pub const tty0 = if (@hasDecl(harness, "tty0")) harness.tty0 else null;

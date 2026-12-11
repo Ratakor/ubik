@@ -44,7 +44,7 @@ pub const TSS = extern struct {
     iopb: u16 align(1),
 
     const Descriptor = packed struct(u128) {
-        limit_low: u16 = @sizeOf(TSS),
+        limit_low: u16 = @sizeOf(TSS) - 1,
         base_low: u16 = undefined,
         base_mid: u8 = undefined,
         access: u8 = 0b1000_1001,

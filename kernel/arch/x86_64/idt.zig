@@ -2,6 +2,7 @@ const std = @import("std");
 const x86 = @import("../x86_64.zig");
 const gdt = @import("gdt.zig");
 const vmm = @import("root").vmm;
+const sched = @import("root").sched;
 const log = std.log.scoped(.idt);
 
 pub const InterruptHandler = *const fn (ctx: *Context) callconv(.{ .x86_64_sysv = .{} }) void;
@@ -110,6 +111,7 @@ const exceptions = [_][]const u8{
 };
 
 const page_fault_vector = 0x0e;
+pub const syscall_vector: u8 = 0x80;
 pub var panic_ipi_vector: u8 = undefined;
 var next_vector: u8 = exceptions.len;
 
@@ -140,12 +142,18 @@ pub fn reload() void {
 }
 
 pub fn allocVector() u8 {
-    const vector = @atomicRmw(u8, &next_vector, .Add, 1, .acq_rel);
-    // 0xf0 in a non maskable interrupt from APIC
-    if (vector == 0xf0) {
-        @panic("IDT exhausted");
+    while (true) {
+        const vector = @atomicLoad(u8, &next_vector, .acquire);
+        // 0xf0 is reserved for the APIC NMI; never wrap the allocator.
+        if (vector >= 0xf0) @panic("IDT exhausted");
+        if (@cmpxchgWeak(u8, &next_vector, vector, vector + 1, .acq_rel, .acquire) != null) continue;
+        if (vector != syscall_vector) return vector;
     }
-    return vector;
+}
+
+/// Configure before SMP starts; leaves the entry as an interrupt gate (IF cleared).
+pub fn configureDPL(vector: u8, dpl: u2) void {
+    idt.entries[vector].dpl = dpl;
 }
 
 pub inline fn setIST(vector: u8, ist: u3) void {
@@ -164,7 +172,7 @@ fn panicHandler() callconv(.naked) noreturn {
 fn defaultHandler(ctx: *Context) callconv(.{ .x86_64_sysv = .{} }) void {
     const cr2 = x86.readRegister("cr2");
 
-    if (ctx.cs == gdt.user_code) {
+    if (ctx.cs & 3 == 3 and ctx.vector < exceptions.len) {
         switch (ctx.vector) {
             0x0e => {
                 if (vmm.handlePageFault(cr2, @bitCast(@as(u32, @intCast(ctx.error_code))))) {
@@ -173,9 +181,9 @@ fn defaultHandler(ctx: *Context) callconv(.{ .x86_64_sysv = .{} }) void {
                     log.err("failed to handle page fault: {}", .{err});
                 }
             },
-            // TODO
             else => {},
         }
+        sched.exit(@intCast(128 + ctx.vector));
     }
 
     const cr3 = x86.readRegister("cr3");
@@ -238,11 +246,12 @@ fn makeHandler(comptime vector: u8) *const fn () callconv(.naked) void {
             };
             if (!has_error_code) asm volatile ("pushq $0");
 
+            // An i8 immediate sign-extends vectors >= 0x80 during PUSHQ.
             asm volatile (
                 \\pushq %[vector]
                 \\jmp commonStub
                 :
-                : [vector] "i" (vector),
+                : [vector] "i" (@as(u64, vector)),
             );
         }
     }.handler;

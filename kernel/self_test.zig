@@ -264,6 +264,61 @@ fn lifecycleTests(remote: usize) void {
     serial.print("UBIK SELFTEST process/create/fork/exit/reap PASS\n", .{});
 }
 
+var user_done: sched.TestCompletion = .{};
+var user_peer_done: sched.TestCompletion = .{};
+var user_peer_ready: Atomic(bool) = .init(false);
+var user_peer_stop: Atomic(bool) = .init(false);
+
+fn userPeer(_: ?*anyopaque) callconv(.c) void {
+    user_peer_ready.store(true, .release);
+    while (!user_peer_stop.load(.acquire)) std.atomic.spinLoopHint();
+}
+
+fn userspaceTests(remote: usize) void {
+    const userspace = @import("userspace.zig");
+    const count = sched.processes.items.len;
+    if (userspace.create(@embedFile("init_elf"), &.{"invalid\x00argument"}, &.{})) |_| {
+        fail("accepted invalid user stack string");
+    } else |err| check(err == error.EmbeddedNul, "user construction rollback error");
+    check(sched.processes.items.len == count, "failed user construction leaked process");
+    const Case = struct { mode: ?[]const u8, status: i32 };
+    const cases = [_]Case{
+        .{ .mode = null, .status = 0 },
+        .{ .mode = "write-text", .status = 142 },
+        .{ .mode = "nx-stack", .status = 142 },
+        .{ .mode = "kernel-memory", .status = 142 },
+        .{ .mode = "io-port", .status = 141 },
+    };
+    for (cases) |case| {
+        var argv = [_][]const u8{ "init", case.mode orelse "" };
+        const process = userspace.create(@embedFile("init_elf"), argv[0..if (case.mode == null) @as(usize, 1) else 2], &.{"UBIK=1"}) catch fail("user ELF/stack construction");
+        const thread = process.threads.items[0];
+        thread.self_test_cpu = remote;
+        user_done = .{};
+        thread.self_test_completion = &user_done;
+        check(thread.ctx.cs & 3 == 3 and thread.ctx.ss & 3 == 3 and thread.ctx.rsp % 16 == 0, "user context selectors/alignment");
+        const stack_pte = process.addr_space.virt2pte(thread.ctx.rsp, false) catch fail("user stack PTE");
+        check(stack_pte.present and stack_pte.user and stack_pte.writable and stack_pte.execute_disable, "user stack permissions");
+        const code = process.addr_space.virt2pte(thread.ctx.rip, false) catch fail("user entry PTE");
+        check(code.present and code.user and !code.writable and !code.execute_disable, "user code permissions");
+        if (case.mode == null) {
+            _ = spawn(&userPeer, remote, &user_peer_done);
+            while (!user_peer_ready.load(.acquire)) sched.yield();
+        }
+        sched.enqueue(thread) catch fail("user thread enqueue");
+        check(process.waitExited() == case.status, "user exit/fault status");
+        join(&user_done);
+        if (case.mode == null) {
+            user_peer_stop.store(true, .release);
+            join(&user_peer_done);
+        }
+        check(process.threads.items.len == 0, "user thread not reclaimed");
+        process.deinit() catch fail("user process reap");
+    }
+    check(sched.processes.items.len == count, "user process registry leak");
+    serial.print("UBIK SELFTEST userspace/ELF/stack/syscalls/protection/reap PASS\n", .{});
+}
+
 pub fn run(_: ?*anyopaque) callconv(.c) void {
     check(cpuId() == 0, "controller CPU pinning");
     serial.print("UBIK SELFTEST START cpus={d} fpu={s}\n", .{
@@ -345,6 +400,7 @@ pub fn run(_: ?*anyopaque) callconv(.c) void {
         if (smp.cpus.len > 1) @as([]const u8, "cross-CPU") else "local",
     });
     lifecycleTests(remote);
+    userspaceTests(remote);
     for (&completions) |*done| check(done.reclaimed.load(.acquire), "live worker at PASS");
     arch.disableInterrupts();
     serial.print("UBIK SELFTEST PASS\n", .{});

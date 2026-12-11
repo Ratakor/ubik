@@ -12,6 +12,8 @@ const pmm = root.pmm;
 const vmm = root.vmm;
 const vfs = @import("vfs.zig");
 const Event = @import("event.zig").Event;
+const UserStack = @import("user_stack.zig");
+const ElfAux = @import("elf.zig").AuxVal;
 const SpinLock = root.SpinLock;
 const self_test = if (@hasDecl(root, "kernel_self_test")) root.kernel_self_test else false;
 
@@ -167,6 +169,8 @@ pub const Thread = struct {
     stacks: std.ArrayListUnmanaged(u64) = .empty,
     pf_stack: u64,
     kernel_stack: u64,
+    user_stack_base: u64 = 0,
+    user_stack_length: usize = 0,
 
     which_event: usize,
     waiting_event: bool = false,
@@ -186,11 +190,62 @@ pub const Thread = struct {
     pub fn initKernelForProcess(process: *Process, func: KernelEntry, arg: ?*anyopaque, tickets: usize) !*Thread {
         const old = lockLifecycle();
         defer unlockLifecycle(old);
+        const thread = try allocate(process, tickets);
+        errdefer thread.destroyStorage();
+        thread.ctx.cs = gdt.kernel_code;
+        thread.ctx.ds = gdt.kernel_data;
+        thread.ctx.es = gdt.kernel_data;
+        thread.ctx.ss = gdt.kernel_data;
+        thread.ctx.rip = @intFromPtr(&kernelEntry);
+        thread.ctx.rdi = @intFromPtr(func);
+        thread.ctx.rsi = @intFromPtr(arg);
+        // A function entered by IRET still needs the SysV CALL-entry alignment.
+        thread.ctx.rsp = thread.kernel_stack - @sizeOf(u64);
+        @as(*u64, @ptrFromInt(thread.ctx.rsp)).* = 0;
+        try process.threads.append(root.allocator, thread);
+        return thread;
+    }
+
+    /// First thread of an exclusively owned, already-loaded userspace process.
+    /// Nothing is published or transferred to VMM until stack construction succeeds.
+    pub fn initUser(process: *Process, aux: ElfAux, argv: []const []const u8, environ: []const []const u8, tickets: usize) !*Thread {
+        const old = lockLifecycle();
+        defer unlockLifecycle(old);
+        if (process.addr_space == vmm.kaddr_space or process.threads.items.len != 0)
+            return error.InvalidProcess;
+        if (aux.entry == 0 or aux.entry >= 0x800000000000) return error.InvalidEntry;
+        const entry = process.addr_space.virt2pte(aux.entry, false) catch return error.InvalidEntry;
+        if (!entry.present or !entry.user or entry.execute_disable) return error.InvalidEntry;
+        const base = std.math.sub(u64, process.thread_stack_top, UserStack.size) catch return error.InvalidStack;
+        const next_top = std.math.sub(u64, base, pmm.page_size) catch return error.InvalidStack;
+        const thread = try allocate(process, tickets);
+        errdefer thread.destroyStorage();
+        try process.threads.ensureUnusedCapacity(root.allocator, 1);
+        const physical = pmm.alloc(UserStack.size / pmm.page_size, true) orelse return error.OutOfMemory;
+        errdefer pmm.free(physical, UserStack.size / pmm.page_size);
+        const storage: [*]u8 = @ptrFromInt(physical + vmm.hhdm_offset);
+        const rsp = try UserStack.build(storage[0..UserStack.size], base, argv, environ, aux);
+        try process.addr_space.mmapRange(base, physical, UserStack.size, ubik.PROT.READ | ubik.PROT.WRITE, .{ .TYPE = .PRIVATE, .ANONYMOUS = true });
+        // No fallible work remains after VMM takes physical-page ownership.
+        thread.user_stack_base = base;
+        thread.user_stack_length = UserStack.size;
+        thread.ctx.cs = gdt.user_code | 3;
+        thread.ctx.ds = gdt.user_data | 3;
+        thread.ctx.es = gdt.user_data | 3;
+        thread.ctx.ss = gdt.user_data | 3;
+        thread.ctx.rip = aux.entry;
+        thread.ctx.rsp = rsp;
+        process.thread_stack_top = next_top;
+        process.threads.appendAssumeCapacity(thread);
+        return thread;
+    }
+
+    // lifecycle_lock held; the caller owns the unpublished allocation on success.
+    fn allocate(process: *Process, tickets: usize) !*Thread {
         if (process.exited.load(.acquire)) return error.ProcessExited;
         if (tickets == 0) return error.InvalidTickets;
         const thread = try root.allocator.create(Thread);
         errdefer root.allocator.destroy(thread);
-
         thread.* = .{
             .tid = next_tid.fetchAdd(1, .monotonic),
             .process = process,
@@ -199,163 +254,35 @@ pub const Thread = struct {
             .enqueued = false,
             .fs_base = 0,
             .cr3 = process.addr_space.cr3(),
-            .fpu_storage = undefined, // defined after
+            .fpu_storage = undefined,
             .pf_stack = undefined,
             .kernel_stack = undefined,
             .which_event = undefined,
         };
-
         errdefer {
             for (thread.stacks.items) |stack| pmm.free(stack, stack_pages);
             thread.stacks.deinit(root.allocator);
         }
-
-        const fpu_storage = try root.allocator.alignedAlloc(u8, .fromByteUnits(arch.cpu.fpu_storage_alignment), arch.cpu.fpu_storage_size);
-        errdefer root.allocator.free(fpu_storage);
-        @memset(fpu_storage, 0);
-        // The legacy FXSAVE region also supplies defaults when XSAVE is unavailable.
-        std.mem.writeInt(u16, fpu_storage[0..2], 0x037f, .little);
-        std.mem.writeInt(u32, fpu_storage[24..28], 0x1f80, .little);
-        thread.fpu_storage = @intFromPtr(fpu_storage.ptr);
-
-        thread.ctx.cs = gdt.kernel_code;
-        thread.ctx.ds = gdt.kernel_data;
-        thread.ctx.es = gdt.kernel_data;
-        thread.ctx.ss = gdt.kernel_data;
+        const fpu = try root.allocator.alignedAlloc(u8, .fromByteUnits(arch.cpu.fpu_storage_alignment), arch.cpu.fpu_storage_size);
+        errdefer root.allocator.free(fpu);
+        @memset(fpu, 0);
+        std.mem.writeInt(u16, fpu[0..2], 0x037f, .little);
+        std.mem.writeInt(u32, fpu[24..28], 0x1f80, .little);
+        thread.fpu_storage = @intFromPtr(fpu.ptr);
         thread.ctx.rflags = @bitCast(arch.RFlags{ .IF = 1 });
-        thread.ctx.rip = @intFromPtr(&kernelEntry);
-        thread.ctx.rdi = @intFromPtr(func);
-        thread.ctx.rsi = @intFromPtr(arg);
         thread.kernel_stack = try thread.allocateStack();
         thread.pf_stack = try thread.allocateStack();
-        // IRET enters a function as if CALL had pushed an eight-byte return address.
-        thread.ctx.rsp = thread.kernel_stack - @sizeOf(u64);
-        @as(*u64, @ptrFromInt(thread.ctx.rsp)).* = 0;
-
-        try process.threads.append(root.allocator, thread);
-
         return thread;
     }
 
-    // TODO: idk if this should be in kernel or userspace
-    pub fn initUser(
-        process: *Process,
-        func: *const anyopaque,
-        args: ?*anyopaque,
-        stack_ptr: ?*anyopaque,
-        argv: [][*:0]u8,
-        environ: [][*:0]u8,
-        tickets: usize,
-    ) !*Thread {
-        const thread = try root.allocator.create(Thread);
-        errdefer thread.deinit();
-        @memset(std.mem.asBytes(thread), 0);
-
-        thread.process = process;
-        thread.tickets = tickets;
-        thread.lock = .{};
-        thread.enqueued = false;
-        thread.reschedule_pending = false;
-        thread.dying = false;
-        thread.stacks = .empty;
-
-        // TODO: ugly + save in threads.stacks so it's easily freed on deinit?
-        var stack: u64 = undefined;
-        var stack_vma: u64 = undefined;
-        if (stack_ptr) |sp| {
-            stack = @intFromPtr(sp);
-            stack_vma = @intFromPtr(sp);
-        } else {
-            const stack_phys = pmm.alloc(stack_pages, true) orelse return error.OutOfMemory;
-            errdefer pmm.free(stack_phys, stack_pages);
-
-            stack = stack_phys + stack_size + vmm.hhdm_offset;
-            stack_vma = process.thread_stack_top;
-            try process.addr_space.mmapRange(
-                process.thread_stack_top - stack_size,
-                stack_phys,
-                stack_size,
-                ubik.PROT.READ | ubik.PROT.WRITE,
-                .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-            );
-            process.thread_stack_top -= stack_size - pmm.page_size;
-        }
-
-        thread.kernel_stack = blk: {
-            const stack_phys = pmm.alloc(stack_pages, true) orelse return error.OutOfMemory;
-            errdefer pmm.free(stack_phys, stack_pages);
-            try thread.stacks.append(root.allocator, stack_phys);
-            break :blk stack_phys + stack_size + vmm.hhdm_offset;
-        };
-
-        thread.pf_stack = blk: {
-            const stack_phys = pmm.alloc(stack_pages, true) orelse return error.OutOfMemory;
-            errdefer pmm.free(stack_phys, stack_pages);
-            try thread.stacks.append(root.allocator, stack_phys);
-            break :blk stack_phys + stack_size + vmm.hhdm_offset;
-        };
-
-        thread.ctx.cs = gdt.user_code;
-        thread.ctx.ds = gdt.user_data;
-        thread.ctx.es = gdt.user_data;
-        thread.ctx.ss = gdt.user_data;
-        thread.ctx.rflags = @bitCast(arch.RFlags{ .IF = 1 });
-        thread.ctx.rip = @intFromPtr(func);
-        thread.ctx.rdi = @intFromPtr(args);
-        thread.ctx.rsp = stack_vma;
-        thread.cr3 = process.addr_space.cr3();
-
-        // const fpu_storage_phys = pmm.alloc(arch.cpu.fpu_storage_pages, true) orelse return error.OutOfMemory;
-        // thread.fpu_storage = fpu_storage_phys + vmm.hhdm_offset;
-
-        // TODO: set up FPU control word and MXCSR based on SysV ABI
-        arch.cpu.fpuRestore(thread.fpu_storage);
-        const default_fcw: u16 = 0b1100111111;
-        asm volatile (
-            \\fldcw %[fcw]
-            :
-            : [fcw] "m" (default_fcw),
-            : .{ .memory = true });
-        const default_mxcsr: u32 = 0b1111110000000;
-        asm volatile (
-            \\ldmxcsr %[mxcsr]
-            :
-            : [mxcsr] "m" (default_mxcsr),
-            : .{ .memory = true });
-        arch.cpu.fpuSave(thread.fpu_storage);
-
-        thread.tid = process.threads.items.len; // TODO?
-
-        if (process.threads.items.len == 0) {
-            const stack_top = stack;
-            _ = stack_top;
-
-            for (environ) |entry| {
-                const len = std.mem.len(entry);
-                stack = stack - len - 1;
-                @memcpy(@as(u8, @ptrFromInt(stack)), entry[0..len]);
-            }
-
-            for (argv) |arg| {
-                const len = std.mem.len(arg);
-                stack = stack - len - 1;
-                @memcpy(@as(u8, @ptrFromInt(stack)), arg[0..len]);
-            }
-
-            // TODO
-            stack = std.mem.alignBackward(stack, 16);
-            if ((argv.len + environ.len + 1) & 1 != 0) {
-                stack -= @sizeOf(u64);
-            }
-
-            // TODO: elf
-            // TODO: stuff
-        }
-
-        try process.threads.append(root.allocator, thread);
-
-        @compileError("not finished yet");
-        // return thread;
+    fn destroyStorage(self: *Thread) void {
+        if (self.user_stack_length != 0)
+            self.process.addr_space.munmap(self.user_stack_base, self.user_stack_length) catch unreachable;
+        for (self.stacks.items) |stack| pmm.free(stack, stack_pages);
+        self.stacks.deinit(root.allocator);
+        const fpu: [*]align(arch.cpu.fpu_storage_alignment) u8 = @ptrFromInt(self.fpu_storage);
+        root.allocator.free(fpu[0..arch.cpu.fpu_storage_size]);
+        root.allocator.destroy(self);
     }
 
     fn allocateStack(self: *Thread) !u64 {
@@ -389,13 +316,7 @@ pub const Thread = struct {
         const process = self.process;
         const status = self.exit_status;
         removePointer(*Thread, &process.threads, self);
-        for (self.stacks.items) |stack| {
-            pmm.free(stack, stack_pages);
-        }
-        self.stacks.deinit(root.allocator);
-        const fpu_storage: [*]align(arch.cpu.fpu_storage_alignment) u8 = @ptrFromInt(self.fpu_storage);
-        root.allocator.free(fpu_storage[0..arch.cpu.fpu_storage_size]);
-        root.allocator.destroy(self);
+        self.destroyStorage();
         if (process.threads.items.len == 0 and process != kernel_process) {
             process.exit_status = status;
             process.exited.store(true, .release);
@@ -607,7 +528,9 @@ fn schedHandler(ctx: *arch.Context) callconv(.{ .x86_64_sysv = .{} }) void {
         // The interrupt already switched to IST1. Nothing below may access the
         // outgoing thread after publishing its saved context to another CPU.
         cpu.current_thread = null;
-        cpu.tss.ist2 = cpu.tss.rsp0;
+        cpu.tss.rsp0 = cpu.interrupt_stack;
+        cpu.tss.ist2 = cpu.interrupt_stack;
+        cpu.tss.ist3 = cpu.interrupt_stack;
         // Retire CR3 before releasing the running lock, including on migration:
         // another CPU may run and finish the final thread immediately.
         vmm.switchPageTable(vmm.kaddr_space.cr3());
@@ -633,13 +556,8 @@ fn schedHandler(ctx: *arch.Context) callconv(.{ .x86_64_sysv = .{} }) void {
             arch.wrmsr(.fs_base, next_thread.fs_base);
             cpu.current_thread = next_thread;
 
-            // TODO: SYSENTER: syscall
-            // if (sysenter) {
-            //     arch.wrmsr(0x175, @intFromPtr(next_thread.kernel_stack));
-            // } else {
-            //     cpu.tss.ist3 = @intFromPtr(next_thread.kernel_stack);
-            // }
-
+            cpu.tss.rsp0 = next_thread.kernel_stack;
+            cpu.tss.ist3 = next_thread.kernel_stack;
             cpu.tss.ist2 = next_thread.pf_stack;
 
             vmm.switchPageTable(next_thread.cr3);
@@ -721,8 +639,7 @@ pub fn yieldAwait() void {
 }
 
 fn contextSwitch(ctx: *arch.Context) noreturn {
-    std.debug.assert(ctx.cs == gdt.kernel_code);
-    // TODO: switch page table?
+    std.debug.assert(ctx.cs == gdt.kernel_code or ctx.cs == (gdt.user_code | 3));
     asm volatile (
         \\mov %[ctx], %rsp
         \\pop %rax

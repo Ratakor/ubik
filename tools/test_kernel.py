@@ -57,6 +57,8 @@ def main():
                 "UBIK SELFTEST process/create/fork/exit/reap PASS",
                 f"UBIK SELFTEST event PASS mode={mode} waiter={1 if cpus > 1 else 0} waker=0",
                 f"UBIK SELFTEST mapping/remap/unmap/TLB/reclaim PASS mode={mode}",
+                "UBIK USER hello",
+                "UBIK SELFTEST userspace/ELF/stack/syscalls/protection/reap PASS",
                 "UBIK SELFTEST PASS",
             ]
             valid = (not timed_out and status == 33
