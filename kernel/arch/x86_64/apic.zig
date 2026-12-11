@@ -25,12 +25,12 @@ const LAPIC = struct {
     };
 
     fn read(register: Register) u32 {
-        const reg = @intFromEnum(register);
+        const reg = @backingInt(register);
         return @as(*volatile u32, @ptrFromInt(lapic_base + reg)).*;
     }
 
     fn write(register: Register, val: u32) void {
-        const reg = @intFromEnum(register);
+        const reg = @backingInt(register);
         const addr: *volatile u32 = @ptrFromInt(lapic_base + reg);
         addr.* = val;
     }

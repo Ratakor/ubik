@@ -89,7 +89,7 @@ pub fn log(
         dmesg_writer.print(fmt, args) catch {};
     }
 
-    if (comptime builtin.mode == .Debug) {
+    if (comptime builtin.mode == .debug) {
         serial.print("[{d: >5}.{d:0>6}] ", .{
             @as(usize, @intCast(time.monotonic.sec)),
             @as(usize, @intCast(time.monotonic.nsec)) / std.time.ns_per_ms,
@@ -290,7 +290,7 @@ fn initDebugInfo() !void {
             else => return err,
         };
         if (data) |bytes| {
-            debug_info.?.sections[@intFromEnum(id)] = .{ .data = bytes, .owned = false };
+            debug_info.?.sections[@backingInt(id)] = .{ .data = bytes, .owned = false };
         }
     }
 

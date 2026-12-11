@@ -21,11 +21,11 @@ pub const Color = enum(u8) {
     bright_white,
 
     pub inline fn setFg(writer: *std.Io.Writer, fg: Color) !void {
-        try writer.print(csi ++ "{d}m", .{@intFromEnum(fg)});
+        try writer.print(csi ++ "{d}m", .{@backingInt(fg)});
     }
 
     pub inline fn setBg(writer: *std.Io.Writer, bg: Color) !void {
-        try writer.print(csi ++ "{d}m", .{@intFromEnum(bg) + 10});
+        try writer.print(csi ++ "{d}m", .{@backingInt(bg) + 10});
     }
 };
 

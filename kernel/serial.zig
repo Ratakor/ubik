@@ -28,7 +28,7 @@ pub fn print(comptime fmt: []const u8, args: anytype) void {
 
 pub fn init() void {
     inline for (comptime std.enums.values(Port)) |port| {
-        if (initPort(@intFromEnum(port))) {
+        if (initPort(@backingInt(port))) {
             log.info("init {}: success", .{port});
         } else {
             log.warn("init {}: fail", .{port});
@@ -55,14 +55,14 @@ fn initPort(port: u16) bool {
 }
 
 inline fn transmitterIsEmpty(port: Port) bool {
-    return arch.in(u8, @intFromEnum(port) + 5) & 0b01000000 != 0;
+    return arch.in(u8, @backingInt(port) + 5) & 0b01000000 != 0;
 }
 
 inline fn transmitData(port: Port, value: u8) void {
     while (!transmitterIsEmpty(port)) {
         std.atomic.spinLoopHint();
     }
-    arch.out(u8, @intFromEnum(port), value);
+    arch.out(u8, @backingInt(port), value);
 }
 
 fn drain(_: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {

@@ -369,7 +369,7 @@ pub fn init(
     @memset(tty.grid, default_c);
     @memset(tty.queue.allocatedSlice(), std.mem.zeroes(QueueItem));
     @memset(tty.map, null);
-    @memset(tty.framebuffer, @intFromEnum(default_bg));
+    @memset(tty.framebuffer, @backingInt(default_bg));
 
     tty.callback = callback orelse dummyCallBack;
     // Input is still an EOF-only stub, matching read(). Output is unbuffered.
@@ -472,7 +472,7 @@ fn plotChar(self: *TTY, c: *const Char, _x: usize, _y: usize) void {
 
         for (0..font_width) |fx| {
             const draw = glyph[fy * font_width + fx];
-            fb_line[fx] = @intFromEnum(if (draw) c.fg else c.bg);
+            fb_line[fx] = @backingInt(if (draw) c.fg else c.bg);
         }
     }
 }
@@ -492,7 +492,7 @@ fn plotCharFast(self: *const TTY, old: *const Char, c: *const Char, _x: usize, _
             const old_draw = old_glyph[fy * font_width + fx];
             const new_draw = new_glyph[fy * font_width + fx];
             if (old_draw != new_draw) {
-                fb_line[fx] = @intFromEnum(if (new_draw) c.fg else c.bg);
+                fb_line[fx] = @backingInt(if (new_draw) c.fg else c.bg);
             }
         }
     }
@@ -673,11 +673,11 @@ inline fn setTextBgBright(self: *TTY, bg: usize) void {
 }
 
 inline fn setTextFgRgb(self: *TTY, fg: u32) void {
-    self.text_fg = @enumFromInt(fg);
+    self.text_fg = @fromBackingInt(@intCast(fg));
 }
 
 inline fn setTextBgRgb(self: *TTY, bg: u32) void {
-    self.text_bg = @enumFromInt(bg);
+    self.text_bg = @fromBackingInt(@intCast(bg));
 }
 
 inline fn setTextFgDefault(self: *TTY) void {
@@ -1738,7 +1738,7 @@ pub fn readKey(self: *TTY, input: u8) void {
     if (self.extra_scancodes) {
         self.extra_scancodes = false;
 
-        switch (@as(ScanCode, @enumFromInt(input))) {
+        switch (@as(ScanCode, @fromBackingInt(@intCast(input)))) {
             .ctrl => {
                 self.ctrl_active = true;
                 return;
@@ -1777,7 +1777,7 @@ pub fn readKey(self: *TTY, input: u8) void {
         }
     }
 
-    switch (@as(ScanCode, @enumFromInt(input))) {
+    switch (@as(ScanCode, @fromBackingInt(@intCast(input)))) {
         .shift_left, .shift_right => {
             self.shift_active = true;
             return;

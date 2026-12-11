@@ -14,7 +14,7 @@ A kernel
 - write core in zig and the rest in nov
 
 # Clone, build and run
-Use Zig **0.16.0** (with LLVM support), `xorriso`, `make`, a C compiler,
+Use Zig **0.17.0** (with LLVM support), `xorriso`, `make`, a C compiler,
 and `qemu-system-x86_64`, then run
 
 ```console
@@ -35,7 +35,16 @@ The kernel uses Zig's LLVM backend for its interrupt-stub inline assembly.
 Historical Limine protocol bindings are vendored in `lib/limine`; the bootloader
 submodule is still required to build the ISO. Panic diagnostics retain DWARF
 source lookup using frame pointers. Heap safety checks remain enabled in safe
-builds, but hosted allocator stack-trace capture is disabled.
+builds, but hosted allocator stack-trace capture is disabled. Optimized builds
+use `zig build -Doptimize=safe`, `-Doptimize=fast`, or `-Doptimize=small`.
+
+Zig 0.17.0's compiler runtime needs a soft-float x86 workaround: the build
+creates a copy of the installed runtime sources in the cache and guards C
+long-double exports that are incompatible with that ABI. All other runtime
+helpers are retained. The runtime alone uses `small` optimization to avoid an
+LLVM verifier failure in its f80/f128 helpers; the kernel keeps the selected
+optimization mode. This preserves the no-SSE startup target without modifying
+the installed compiler.
 
 # File structure
 This shouldn't be in readme.

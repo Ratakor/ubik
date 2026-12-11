@@ -8,16 +8,24 @@ const Alignment = std.mem.Alignment;
 
 const HeapAllocator = @This();
 
-// Zig's hosted mutex and self-unwinder are unavailable in the kernel. Keep
-// allocation safety checks, with our IRQ-safe lock and physical-page backend.
+// Zig 0.17 retains DebugAllocator as a deprecated API. SafeAllocator calls
+// std.Thread.getCpuCount(), which is unsupported on freestanding targets.
+// Keep allocation diagnostics without hosted mutexes or the self-unwinder,
+// using our IRQ-safe lock and explicit physical-page backend.
 backend: std.heap.DebugAllocator(.{
     .thread_safe = false,
     .stack_trace_frames = 0,
-    .verbose_log = builtin.mode == .Debug,
+    .verbose_log = builtin.mode == .debug,
     .backing_allocator_zeroes = false,
     .page_size = pmm.page_size,
 }) = .{ .backing_allocator = .{ .ptr = undefined, .vtable = &PageAllocator.vtable } },
 lock: SpinLock = .{},
+
+pub fn deinit(self: *HeapAllocator) std.heap.Check {
+    self.lock.lock();
+    defer self.lock.unlock();
+    return self.backend.deinit();
+}
 
 pub fn allocator(self: *HeapAllocator) Allocator {
     return .{ .ptr = self, .vtable = &.{

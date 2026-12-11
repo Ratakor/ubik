@@ -16,8 +16,10 @@ pub const kernel_file_request = if (@hasDecl(harness, "kernel_file_request")) &h
 
 pub fn main() !void {
     for (@import("builtin").test_functions) |case| {
-        std.testing.allocator_instance = .init;
-        defer if (std.testing.allocator_instance.deinit() == .leak) @panic("test allocator leak");
+        std.testing.allocator_instance = .init(std.heap.page_allocator, .{
+            .check_write_after_free = true,
+        });
+        defer if (std.testing.allocator_instance.deinit() != 0) @panic("test allocator leak");
         std.debug.print("{s}... ", .{case.name});
         try case.func();
         std.debug.print("OK\n", .{});

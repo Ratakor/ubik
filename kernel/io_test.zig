@@ -16,14 +16,14 @@ pub const arch = struct {
     var status_reads: usize = 0;
 
     pub fn out(comptime T: type, port: u16, value: T) void {
-        std.debug.assert(T == u8 and port == @intFromEnum(serial.Port.com1));
+        std.debug.assert(T == u8 and port == @backingInt(serial.Port.com1));
         std.debug.assert(transmitted_len < transmitted.len);
         transmitted[transmitted_len] = value;
         transmitted_len += 1;
     }
 
     pub fn in(comptime T: type, port: u16) T {
-        std.debug.assert(T == u8 and port == @intFromEnum(serial.Port.com1) + 5);
+        std.debug.assert(T == u8 and port == @backingInt(serial.Port.com1) + 5);
         status_reads += 1;
         return 0x40; // UART transmitter empty; no hardware polling.
     }
@@ -140,7 +140,7 @@ test "TTY writer updates the grid immediately and preserves splat order" {
 test "TTY input remains an EOF-only stub without modifying the caller buffer" {
     const fixture = try TestTTY.init();
     defer fixture.deinit();
-    var buffer = [_]u8{0xa5} ** 4;
+    var buffer: [4]u8 = @splat(0xa5);
     try std.testing.expectEqual(@as(usize, 0), try fixture.tty.read(&buffer));
     try std.testing.expectEqualSlices(u8, &.{ 0xa5, 0xa5, 0xa5, 0xa5 }, &buffer);
     try std.testing.expectEqual(@as(usize, 0), try fixture.tty.read(buffer[0..0]));
@@ -155,7 +155,7 @@ test "TTY consumes terminal escapes and keyboard cursor movement" {
     try term.Color.setFg(tty.writer(), .red);
     try term.setCursor(tty.writer(), 3, 2);
     try term.hideCursor(tty.writer());
-    try std.testing.expectEqual(@as(u32, 0xaa0000), @intFromEnum(tty.text_fg));
+    try std.testing.expectEqual(@as(u32, 0xaa0000), @backingInt(tty.text_fg));
     try std.testing.expectEqual(@as(usize, 3), tty.cursor_x);
     try std.testing.expectEqual(@as(usize, 2), tty.cursor_y);
     try std.testing.expect(!tty.cursor_enabled);
@@ -227,7 +227,7 @@ test "debug logging uses the mock clock and releases its production spinlock" {
     defer debug.init();
     debug.log(.info, .io_test, "value {d}", .{42});
     try std.testing.expect(arch.interrupts);
-    if (builtin.mode == .Debug) {
+    if (builtin.mode == .debug) {
         try std.testing.expectEqualStrings("[   12.000345] \x1b[32minfo\x1b[m@io_test: value 42\n", arch.output());
     } else {
         try std.testing.expectEqualStrings("", arch.output());

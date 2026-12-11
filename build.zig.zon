@@ -1,11 +1,12 @@
 .{
     .name = .ubik,
     .fingerprint = 0x58a9f8c2211faf62,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
     .version = "0.1.0",
     .dependencies = .{},
     .paths = .{
         "lib",
+        "tools",
         "build.zig",
         "build.zig.zon",
         "LICENSE",

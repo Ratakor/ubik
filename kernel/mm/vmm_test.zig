@@ -1,5 +1,5 @@
 //! Host-only harness; no kernel initialization or privileged instructions.
-//! Run from the repository root with Zig 0.16.0: zig build test
+//! Run from the repository root with Zig 0.17.0: zig build test
 //! The runner re-exports this module so kernel @import("root") sees the mocks.
 const std = @import("std");
 const ubik = @import("ubik");
@@ -67,7 +67,7 @@ pub const pmm = struct {
     pub const page_size = 4096;
     // Static aligned storage keeps physical addresses dereferenceable at HHDM 0.
     var storage: [256][page]u8 align(page) = undefined;
-    var used: [256]bool = [_]bool{false} ** 256;
+    var used: [256]bool = @splat(false);
     var live: usize = 0;
     var budget: ?usize = null;
 
@@ -185,8 +185,11 @@ test "heap allocator restores IRQs and reclaims small and large backing allocati
         defer std.testing.expectEqual(baseline, pmm.live) catch @panic("heap backing page leak");
         var heap: @import("HeapAllocator.zig") = .{};
         defer {
-            std.testing.expectEqual(.ok, heap.backend.deinit()) catch @panic("heap allocator leak");
+            std.testing.expectEqual(.ok, heap.deinit()) catch @panic("heap allocator leak");
             std.testing.expectEqual(enabled, arch.interrupts) catch @panic("heap deinit changed IRQ state");
+            std.testing.expect(heap.lock.tryLock()) catch @panic("heap deinit leaked lock");
+            heap.lock.unlock();
+            std.testing.expectEqual(enabled, arch.interrupts) catch @panic("heap lock changed IRQ state");
         }
         const heap_allocator = heap.allocator();
         arch.interrupts = enabled;
@@ -236,6 +239,31 @@ test "heap allocator restores IRQs and reclaims small and large backing allocati
         try std.testing.expect(heap.lock.tryLock());
         heap.lock.unlock();
         try std.testing.expectEqual(enabled, arch.interrupts);
+    }
+}
+
+test "heap allocator first allocation OOM preserves IRQs and releases its lock" {
+    for ([_]bool{ true, false }) |enabled| {
+        setup();
+        defer teardown();
+        defer arch.interrupts = true;
+        const baseline = pmm.live;
+        var heap: @import("HeapAllocator.zig") = .{};
+        defer {
+            std.testing.expectEqual(.ok, heap.deinit()) catch @panic("heap allocator leak");
+            std.testing.expectEqual(baseline, pmm.live) catch @panic("heap backing page leak");
+            std.testing.expectEqual(enabled, arch.interrupts) catch @panic("heap deinit changed IRQ state");
+        }
+        arch.interrupts = enabled;
+        pmm.budget = 0;
+        inline for (.{ 33, 8 * page }) |size| {
+            try std.testing.expectError(error.OutOfMemory, heap.allocator().alloc(u8, size));
+            try std.testing.expectEqual(baseline, pmm.live);
+            try std.testing.expectEqual(enabled, arch.interrupts);
+            try std.testing.expect(heap.lock.tryLock());
+            heap.lock.unlock();
+            try std.testing.expectEqual(enabled, arch.interrupts);
+        }
     }
 }
 

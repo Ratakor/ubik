@@ -168,7 +168,7 @@ pub inline fn rdmsr(msr: MSR) u64 {
         \\rdmsr
         : [_] "={eax}" (low),
           [_] "={edx}" (high),
-        : [_] "{ecx}" (@intFromEnum(msr)),
+        : [_] "{ecx}" (@backingInt(msr)),
         : .{ .memory = true });
 
     return @as(u64, low) | (@as(u64, high) << 32);
@@ -180,7 +180,7 @@ pub inline fn wrmsr(msr: MSR, value: u64) void {
         :
         : [_] "{eax}" (@as(u32, @truncate(value))),
           [_] "{edx}" (@as(u32, @truncate(value >> 32))),
-          [_] "{ecx}" (@intFromEnum(msr)),
+          [_] "{ecx}" (@backingInt(msr)),
         : .{ .memory = true });
 }
 

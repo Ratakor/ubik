@@ -33,7 +33,7 @@ pub const Event = struct {
     }
 };
 
-pub var int_events = [_]Event{.{}} ** 256;
+pub var int_events: [256]Event = @splat(.{});
 
 pub fn init() void {
     for (32..0xef) |vec| {

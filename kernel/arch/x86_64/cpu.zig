@@ -264,7 +264,7 @@ pub inline fn fpuRestore(ctx: u64) void {
 }
 
 inline fn hasFeature(features: u64, feat: Feature) bool {
-    return features & @intFromEnum(feat) != 0;
+    return features & @backingInt(feat) != 0;
 }
 
 fn initFeatures(is_bsp: bool) void {
@@ -274,14 +274,14 @@ fn initFeatures(is_bsp: bool) void {
     // TODO: check if sse, sse2, pat, msr, ... features are available?
 
     var cr0: u64 = x86.readRegister("cr0");
-    cr0 &= ~@intFromEnum(CR0.em);
-    cr0 |= @intFromEnum(CR0.mp);
+    cr0 &= ~@backingInt(CR0.em);
+    cr0 |= @backingInt(CR0.mp);
     x86.writeRegister("cr0", cr0);
 
     // enable SSE/SSE2
     var cr4: u64 = x86.readRegister("cr4");
-    cr4 |= @intFromEnum(CR4.osfxsr);
-    cr4 |= @intFromEnum(CR4.osxmmexcpt);
+    cr4 |= @backingInt(CR4.osfxsr);
+    cr4 |= @backingInt(CR4.osxmmexcpt);
     x86.writeRegister("cr4", cr4);
 
     // init PAT
@@ -308,23 +308,23 @@ fn initFeatures(is_bsp: bool) void {
         use_xsave = true;
 
         cr4 = x86.readRegister("cr4");
-        cr4 |= @intFromEnum(CR4.osxsave);
+        cr4 |= @backingInt(CR4.osxsave);
         x86.writeRegister("cr4", cr4);
 
         var xcr0: u64 = 0;
-        xcr0 |= @intFromEnum(XCR0.x87);
-        xcr0 |= @intFromEnum(XCR0.sse);
+        xcr0 |= @backingInt(XCR0.x87);
+        xcr0 |= @backingInt(XCR0.sse);
 
         if (hasFeature(features, .avx)) {
             if (is_bsp) log.info("saving avx state using xsave", .{});
-            xcr0 |= @intFromEnum(XCR0.avx);
+            xcr0 |= @backingInt(XCR0.avx);
         }
 
         if (x86.cpuid(7, 0).ebx & @as(u64, 1 << 16) != 0) {
             if (is_bsp) log.info("saving avx512 state using xsave", .{});
-            xcr0 |= @intFromEnum(XCR0.opmask);
-            xcr0 |= @intFromEnum(XCR0.zmm_hi256);
-            xcr0 |= @intFromEnum(XCR0.hi16_zmm);
+            xcr0 |= @backingInt(XCR0.opmask);
+            xcr0 |= @backingInt(XCR0.zmm_hi256);
+            xcr0 |= @backingInt(XCR0.hi16_zmm);
         }
 
         x86.wrxcr(0, xcr0);

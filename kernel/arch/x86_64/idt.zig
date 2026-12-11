@@ -113,7 +113,7 @@ const page_fault_vector = 0x0e;
 pub var panic_ipi_vector: u8 = undefined;
 var next_vector: u8 = exceptions.len;
 
-var isr = [_]InterruptHandler{defaultHandler} ** 256;
+var isr: [256]InterruptHandler = @splat(defaultHandler);
 var idt: IDT = .{};
 
 pub fn init() void {

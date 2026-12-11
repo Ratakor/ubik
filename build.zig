@@ -45,8 +45,8 @@ fn buildKernel(b: *std.Build) *std.Build.Step.Compile {
         .optimize = optimize,
         .code_model = if (arch == .x86_64) .kernel else .default,
         .strip = b.option(bool, "strip", "Strip the kernel") orelse switch (optimize) {
-            .Debug, .ReleaseSafe => false,
-            .ReleaseFast, .ReleaseSmall => true,
+            .debug, .safe => false,
+            .fast, .small => true,
         },
         .omit_frame_pointer = false,
         .red_zone = false,
@@ -63,9 +63,63 @@ fn buildKernel(b: *std.Build) *std.Build.Step.Compile {
     kernel.pie = true;
 
     kernel.lto = .none;
+    if (arch == .x86_64) {
+        kernel.bundle_compiler_rt = false;
+        kernel.root_module.linkLibrary(buildSoftFloatRuntime(b, target));
+    }
     kernel.setLinkerScript(b.path(concat(b, &[_][]const u8{ "kernel/linker-", @tagName(arch), ".ld" })));
 
     return kernel;
+}
+
+fn buildSoftFloatRuntime(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    const generator = b.addExecutable(.{
+        .name = "soft_float_rt",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/soft_float_rt.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }),
+    });
+    const lib = std.Build.LazyPath.zig_lib;
+    const patched_files: []const []const u8 = &.{
+        "cos.zig",   "exp.zig",  "exp2.zig",   "fabs.zig", "floor_ceil.zig", "fma.zig",
+        "fmax.zig",  "fmin.zig", "fmod.zig",   "log.zig",  "log10.zig",      "log2.zig",
+        "round.zig", "sin.zig",  "sincos.zig", "sqrt.zig", "tan.zig",        "trunc.zig",
+    };
+    const files = b.addWriteFiles();
+    const source = files.addCopyFile(lib.path(b, "compiler_rt.zig"), "compiler_rt.zig");
+    _ = files.addCopyDirectory(lib.path(b, "compiler_rt"), "compiler_rt", .{
+        .exclude_extensions = patched_files,
+    });
+    for (patched_files) |name| {
+        const path = b.fmt("compiler_rt/{s}", .{name});
+        const run = b.addRunArtifact(generator);
+        run.addFileArg(lib.path(b, path));
+        _ = files.addCopyFile(run.addOutputFileArg(name), path);
+    }
+    // Zig 0.17's default runtime exports invalid long-double C signatures for
+    // soft-float x86. Generate a guarded copy from this compiler's own sources,
+    // preserving the integer, floating-point, memory, and other runtime helpers.
+    const runtime = b.addLibrary(.{
+        .name = "kernel_compiler_rt",
+        .linkage = .static,
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = source,
+            .target = target,
+            // Avoid Zig 0.17's LLVM verifier failure in optimized f80/f128 helpers.
+            .optimize = .small,
+            .code_model = .kernel,
+            .pic = true,
+            .red_zone = false,
+            .stack_check = false,
+            .stack_protector = false,
+        }),
+    });
+    runtime.bundle_compiler_rt = false;
+    runtime.lto = .none;
+    return runtime;
 }
 
 fn findModules(b: *std.Build) []const u8 {
@@ -117,23 +171,32 @@ fn buildImage(b: *std.Build, image_name: []const u8) *std.Build.Step.Run {
 
 fn buildHostTests(b: *std.Build) void {
     const test_step = b.step("test", "Run host kernel regression tests");
+    const runtime_tests = b.addTest(.{
+        .name = "soft_float_rt_test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/soft_float_rt.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
     const ubik = b.createModule(.{
         .root_source_file = b.path("lib/ubik.zig"),
         .target = b.graph.host,
-        .optimize = .Debug,
+        .optimize = .debug,
         .omit_frame_pointer = false,
     });
     const lock = b.createModule(.{
         .root_source_file = b.path("kernel/lib/lock.zig"),
         .target = b.graph.host,
-        .optimize = .Debug,
+        .optimize = .debug,
         .omit_frame_pointer = false,
     });
     for ([_][]const u8{ "kernel/lib/lock_test.zig", "kernel/mm/vmm_test.zig", "kernel/io_test.zig" }) |source| {
         const harness = b.createModule(.{
             .root_source_file = b.path(source),
             .target = b.graph.host,
-            .optimize = .Debug,
+            .optimize = .debug,
             .omit_frame_pointer = false,
         });
         // The custom runner is the root; its imports use this module's table.
@@ -152,7 +215,7 @@ fn buildHostTests(b: *std.Build) void {
 pub fn build(b: *std.Build) void {
     comptime {
         const current_zig = builtin.zig_version;
-        const min_zig = std.SemanticVersion.parse("0.16.0") catch unreachable;
+        const min_zig = std.SemanticVersion.parse("0.17.0") catch unreachable;
         if (current_zig.order(min_zig) == .lt) {
             @compileError(std.fmt.comptimePrint(
                 \\Your zig version ({}) does not meet the minimum required version ({})
@@ -200,10 +263,11 @@ pub fn build(b: *std.Build) void {
     }).step);
 
     const fmt_step = b.step("fmt", "Format all source files");
-    fmt_step.dependOn(&b.addFmt(.{ .paths = &[_][]const u8{
-        "kernel",
-        "lib",
-        "build.zig",
+    fmt_step.dependOn(&b.addFmt(.{ .paths = &.{
+        b.path("kernel"),
+        b.path("lib"),
+        b.path("tools"),
+        b.path("build.zig"),
     } }).step);
 
     const clean_step = b.step("clean", "Remove build artifacts");
