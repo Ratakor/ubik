@@ -43,57 +43,102 @@ pub const Process = struct {
     group: ubik.gid_t,
 
     // I/O context
-    cwd: *vfs.Node,
+    cwd: ?*vfs.Node,
     umask: ubik.mode_t,
     fds_lock: SpinLock,
     fds: std.ArrayListUnmanaged(*vfs.FileDescriptor),
 
+    exited: std.atomic.Value(bool),
+    exit_status: i32,
+
     var next_pid = std.atomic.Value(ubik.pid_t).init(0);
 
-    // TODO: more errdefer
+    /// Null creates an owned space (or forks parent). The only borrowed space
+    /// accepted is the immortal kernel space; arbitrary sharing needs refcounts.
     pub fn init(parent: ?*Process, addr_space: ?*vmm.AddressSpace) !*Process {
+        const old = lockLifecycle();
+        defer unlockLifecycle(old);
+        if (addr_space != null and (parent != null or addr_space.? != vmm.kaddr_space))
+            return error.UnsupportedAddressSpace;
+        if (parent) |p| {
+            if (p.exited.load(.acquire)) return error.ProcessExited;
+            if (p.cwd != null or p.fds.items.len != 0) return error.UnsupportedInheritance;
+        }
         const process = try root.allocator.create(Process);
         errdefer root.allocator.destroy(process);
-
-        process.parent = parent;
-        process.threads = .empty;
-        process.children = .empty;
-        process.child_events = .empty;
-
+        // Reserve every publication slot before creating an address space.
+        try processes.ensureUnusedCapacity(root.allocator, 1);
         if (parent) |p| {
-            @memcpy(&process.name, &p.name);
-            process.addr_space = try p.addr_space.fork();
-            process.thread_stack_top = p.thread_stack_top;
-            process.mmap_anon_base = p.mmap_anon_base;
-            process.cwd = p.cwd;
-            process.umask = p.umask;
-
-            try p.children.append(root.allocator, process);
-            try p.child_events.append(root.allocator, &process.event);
-        } else {
-            @memset(&process.name, 0);
-            process.addr_space = addr_space.?;
-            // TODO
-            process.thread_stack_top = 0x0700_0000_0000;
-            process.mmap_anon_base = 0x0800_0000_0000;
-            // process.cwd = vfs.tree.root.?;
-            process.umask = ubik.S.IWGRP | ubik.S.IWOTH;
+            try p.children.ensureUnusedCapacity(root.allocator, 1);
+            try p.child_events.ensureUnusedCapacity(root.allocator, 1);
         }
-
-        try processes.append(root.allocator, process);
-        process.id = next_pid.fetchAdd(1, .release);
-
+        const space = if (parent) |p| try p.addr_space.fork() else addr_space orelse try vmm.AddressSpace.init();
+        process.* = .{
+            .id = next_pid.fetchAdd(1, .monotonic),
+            .name = if (parent) |p| p.name else @splat(0),
+            .parent = parent,
+            .addr_space = space,
+            .mmap_anon_base = if (parent) |p| p.mmap_anon_base else 0x0800_0000_0000,
+            .thread_stack_top = if (parent) |p| p.thread_stack_top else 0x0700_0000_0000,
+            .threads = .empty,
+            .children = .empty,
+            .child_events = .empty,
+            .event = .{},
+            .user = if (parent) |p| p.user else 0,
+            .group = if (parent) |p| p.group else 0,
+            .cwd = null,
+            .umask = if (parent) |p| p.umask else ubik.S.IWGRP | ubik.S.IWOTH,
+            .fds_lock = .{},
+            .fds = .empty,
+            .exited = .init(false),
+            .exit_status = 0,
+        };
+        if (parent) |p| {
+            p.children.appendAssumeCapacity(process);
+            p.child_events.appendAssumeCapacity(&process.event);
+        }
+        processes.appendAssumeCapacity(process);
         return process;
     }
 
-    pub fn deinit(self: *Process) void {
-        // TODO: items of each arraylist + addr_space + parent + processes
+    /// Caller owns the process lifetime: do not race this call with reap.
+    /// A release/acquire completion includes stacks/FPU and CR3 retirement.
+    pub fn waitExited(self: *Process) i32 {
+        while (!self.exited.load(.acquire)) yield();
+        return self.exit_status;
+    }
 
+    /// Never kills threads. Even blocked and not-yet-enqueued threads are Busy.
+    /// Children are orphaned, not destroyed; their explicit owner must reap them.
+    pub fn deinit(self: *Process) !void {
+        const old = arch.toggleInterrupts(false);
+        defer _ = arch.toggleInterrupts(old);
+        const lifecycle_old = lockLifecycle();
+        defer unlockLifecycle(lifecycle_old);
+        self.event.lock.lock();
+        var event_locked = true;
+        defer if (event_locked) self.event.lock.unlock();
+        if (self == kernel_process or self.threads.items.len != 0 or
+            self.event.waiter_count != 0 or self.event.listener_count != 0)
+            return error.Busy;
+        // VFS has no descriptor/cwd release API yet.
+        if (self.cwd != null or self.fds.items.len != 0) return error.UnsupportedResources;
+        if (self.parent) |parent| {
+            removePointer(*Process, &parent.children, self);
+            removePointer(*Event, &parent.child_events, &self.event);
+        }
+        for (self.children.items) |child| child.parent = null;
+        removePointer(*Process, &processes, self);
+        if (self.addr_space != vmm.kaddr_space) self.addr_space.deinit();
         self.threads.deinit(root.allocator);
         self.children.deinit(root.allocator);
         self.child_events.deinit(root.allocator);
         self.fds.deinit(root.allocator);
+        // Unlock the embedded event before releasing its backing allocation.
+        self.event.lock.unlock();
+        event_locked = false;
         root.allocator.destroy(self);
+        return;
     }
 };
 
@@ -108,11 +153,13 @@ pub const Thread = struct {
     tickets: usize,
 
     enqueued: bool,
+    started: bool = false,
     run_prev: ?*Thread = null,
     run_next: ?*Thread = null,
     // enqueued_by_signal: bool, // TODO: for events
     reschedule_pending: bool = false,
     dying: bool = false,
+    exit_status: i32 = 0,
     // gs_base
     fs_base: u64,
     cr3: u64,
@@ -133,18 +180,25 @@ pub const Thread = struct {
 
     // TODO: merge initUser and initKernel?
     pub fn initKernel(func: KernelEntry, arg: ?*anyopaque, tickets: usize) !*Thread {
+        return initKernelForProcess(kernel_process, func, arg, tickets);
+    }
+
+    pub fn initKernelForProcess(process: *Process, func: KernelEntry, arg: ?*anyopaque, tickets: usize) !*Thread {
+        const old = lockLifecycle();
+        defer unlockLifecycle(old);
+        if (process.exited.load(.acquire)) return error.ProcessExited;
         if (tickets == 0) return error.InvalidTickets;
         const thread = try root.allocator.create(Thread);
         errdefer root.allocator.destroy(thread);
 
         thread.* = .{
-            .tid = undefined,
-            .process = kernel_process,
+            .tid = next_tid.fetchAdd(1, .monotonic),
+            .process = process,
             .ctx = std.mem.zeroes(arch.Context),
             .tickets = tickets,
             .enqueued = false,
             .fs_base = 0,
-            .cr3 = kernel_process.addr_space.cr3(),
+            .cr3 = process.addr_space.cr3(),
             .fpu_storage = undefined, // defined after
             .pf_stack = undefined,
             .kernel_stack = undefined,
@@ -178,8 +232,7 @@ pub const Thread = struct {
         thread.ctx.rsp = thread.kernel_stack - @sizeOf(u64);
         @as(*u64, @ptrFromInt(thread.ctx.rsp)).* = 0;
 
-        // TODO
-        // kernel_process.threads.append(root.allocator, thread);
+        try process.threads.append(root.allocator, thread);
 
         return thread;
     }
@@ -317,7 +370,25 @@ pub const Thread = struct {
         die();
     }
 
-    pub fn deinit(self: *Thread) void {
+    /// Cancel only an unstarted, unqueued thread. A borrowed running pointer is
+    /// never a reclamation handle; running threads exit themselves on IST1.
+    pub fn deinit(self: *Thread) !void {
+        const old = lockLifecycle();
+        defer unlockLifecycle(old);
+        sched_lock.lock();
+        if (self.started or self.enqueued or self.waiting_event or self.dying or !self.lock.tryLock()) {
+            sched_lock.unlock();
+            return error.Busy;
+        }
+        sched_lock.unlock();
+        self.reclaim();
+    }
+
+    // lifecycle_lock held; CPU already detached, on IST1 and kernel CR3.
+    fn reclaim(self: *Thread) void {
+        const process = self.process;
+        const status = self.exit_status;
+        removePointer(*Thread, &process.threads, self);
         for (self.stacks.items) |stack| {
             pmm.free(stack, stack_pages);
         }
@@ -325,8 +396,42 @@ pub const Thread = struct {
         const fpu_storage: [*]align(arch.cpu.fpu_storage_alignment) u8 = @ptrFromInt(self.fpu_storage);
         root.allocator.free(fpu_storage[0..arch.cpu.fpu_storage_size]);
         root.allocator.destroy(self);
+        if (process.threads.items.len == 0 and process != kernel_process) {
+            process.exit_status = status;
+            process.exited.store(true, .release);
+            process.event.trigger(false);
+        }
     }
 };
+
+var next_tid: std.atomic.Value(usize) = .init(0);
+// Lifecycle lists are not protected by sched_lock. Never acquire this lock
+// while holding sched_lock; waiters must service synchronous VMM shootdowns.
+var lifecycle_lock: SpinLock = .{};
+
+fn lockLifecycle() bool {
+    const old = arch.toggleInterrupts(false);
+    while (!lifecycle_lock.tryLock()) {
+        vmm.serviceShootdown();
+        std.atomic.spinLoopHint();
+    }
+    return old;
+}
+
+fn unlockLifecycle(old: bool) void {
+    lifecycle_lock.unlock();
+    _ = arch.toggleInterrupts(old);
+}
+
+fn removePointer(comptime T: type, list: *std.ArrayListUnmanaged(T), value: T) void {
+    for (list.items, 0..) |item, i| {
+        if (item == value) {
+            _ = list.orderedRemove(i);
+            return;
+        }
+    }
+    unreachable;
+}
 
 /// reschedule every 50ms
 const quantum = 50_000;
@@ -377,7 +482,10 @@ fn nextThread() ?*Thread {
                     candidate.self_test_cpu == null or candidate.self_test_cpu.? == smp.thisCpu().id
                 else
                     true;
-                if (eligible and candidate.lock.tryLock()) return candidate;
+                if (eligible and candidate.lock.tryLock()) {
+                    candidate.started = true;
+                    return candidate;
+                }
                 candidate = candidate.run_next orelse running_threads.?;
                 if (candidate == thread) return null;
             }
@@ -445,9 +553,16 @@ fn isEnqueued(thread: *Thread) bool {
 }
 
 pub fn die() noreturn {
+    exit(0);
+}
+
+/// Exit the current thread. The final reclaimed thread completes its process.
+pub fn exit(status: i32) noreturn {
     arch.disableInterrupts();
     const thread = currentThread();
     sched_lock.lock();
+    std.debug.assert(!thread.waiting_event);
+    thread.exit_status = status;
     thread.dying = true;
     dequeueLocked(thread);
     sched_lock.unlock();
@@ -493,11 +608,15 @@ fn schedHandler(ctx: *arch.Context) callconv(.{ .x86_64_sysv = .{} }) void {
         // outgoing thread after publishing its saved context to another CPU.
         cpu.current_thread = null;
         cpu.tss.ist2 = cpu.tss.rsp0;
+        // Retire CR3 before releasing the running lock, including on migration:
+        // another CPU may run and finish the final thread immediately.
+        vmm.switchPageTable(vmm.kaddr_space.cr3());
         if (dying) {
-            vmm.switchPageTable(vmm.kaddr_space.cr3());
             const completion = if (comptime self_test) current_thread.self_test_completion else null;
             const pages = if (comptime self_test) current_thread.stacks.items.len * Thread.stack_pages else 0;
-            current_thread.deinit();
+            const lifecycle_old = lockLifecycle();
+            current_thread.reclaim();
+            unlockLifecycle(lifecycle_old);
             if (comptime self_test) {
                 if (completion) |done| {
                     done.stack_pages = pages;

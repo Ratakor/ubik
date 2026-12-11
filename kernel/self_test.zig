@@ -8,6 +8,7 @@ const pmm = root.pmm;
 const vmm = root.vmm;
 const serial = @import("serial.zig");
 const event = @import("event.zig");
+const ubik = @import("ubik");
 const Atomic = std.atomic.Value;
 
 // Outside the identity map, HHDM, and linked kernel; all kernel threads share CR3.
@@ -122,6 +123,147 @@ fn unmap() void {
     } else |err| check(err == error.NotMapped, "unexpected unmap error");
 }
 
+const owned_address: u64 = 0x400000;
+var lifecycle_gate: event.Event = .{};
+var lifecycle_started: Atomic(bool) = .init(false);
+var lifecycle_done: sched.TestCompletion = .{};
+var early_done: sched.TestCompletion = .{};
+var event_done: sched.TestCompletion = .{};
+var exit_event: ?*event.Event = null;
+
+fn expectBusy(process: *sched.Process) void {
+    process.deinit() catch |err| {
+        check(err == error.Busy, "process destruction wrong error");
+        return;
+    };
+    fail("destroyed live process");
+}
+
+fn lifecycleWorker(_: ?*anyopaque) callconv(.c) void {
+    const old = arch.toggleInterrupts(false);
+    const process = sched.currentProcess();
+    _ = arch.toggleInterrupts(old);
+    check(process != sched.kernel_process, "worker process attachment");
+    check(arch.readRegister("cr3") == process.addr_space.cr3(), "owned worker CR3");
+    const word: *volatile u64 = @ptrFromInt(owned_address);
+    check(word.* == first, "fork initial contents");
+    word.* = second;
+    lifecycle_started.store(true, .release);
+    var events = [_]*event.Event{&lifecycle_gate};
+    _ = event.awaitEvents(&events, true);
+    sched.exit(37);
+}
+
+fn earlyExit(_: ?*anyopaque) callconv(.c) void {
+    sched.exit(19);
+}
+
+fn exitObserver(_: ?*anyopaque) callconv(.c) void {
+    var events = [_]*event.Event{exit_event.?};
+    _ = event.awaitEvents(&events, true);
+}
+
+fn lifecycleTests(remote: usize) void {
+    const process_count = sched.processes.items.len;
+    const kernel_threads = sched.kernel_process.threads.items.len;
+    expectBusy(sched.kernel_process);
+    const parent = sched.Process.init(null, null) catch fail("fresh process");
+    check(parent.addr_space != vmm.kaddr_space, "fresh space ownership");
+    check(parent.cwd == null and parent.fds.items.len == 0 and parent.user == 0 and parent.group == 0, "process initialized resources");
+    check(parent.event.pending == 0 and parent.event.listener_count == 0, "process initialized event");
+    const physical = pmm.alloc(1, true) orelse fail("process map allocation");
+    @as(*u64, @ptrFromInt(physical + vmm.hhdm_offset)).* = first;
+    parent.addr_space.mmapRange(owned_address, physical, pmm.page_size, ubik.PROT.READ | ubik.PROT.WRITE, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }) catch fail("process owned map");
+    const child = sched.Process.init(parent, null) catch fail("process fork");
+    check(child.parent == parent and parent.children.items.len == 1 and
+        parent.child_events.items[0] == &child.event, "child publication");
+    check(child.addr_space != parent.addr_space, "fork space isolation");
+
+    const worker = sched.Thread.initKernelForProcess(child, &lifecycleWorker, null, 1) catch fail("owned worker");
+    worker.self_test_cpu = remote;
+    worker.self_test_completion = &lifecycle_done;
+    const early = sched.Thread.initKernelForProcess(child, &earlyExit, null, 1) catch fail("second process thread");
+    early.self_test_cpu = remote;
+    early.self_test_completion = &early_done;
+    check(child.threads.items.len == 2 and child.threads.items[0] == worker and
+        worker.tid != early.tid, "thread registration/TID");
+    expectBusy(child); // Includes registered but never-enqueued threads.
+    sched.enqueue(worker) catch fail("owned enqueue");
+    sched.enqueue(early) catch fail("early enqueue");
+    join(&early_done);
+    check(!child.exited.load(.acquire), "non-final thread completed process");
+    while (!lifecycle_started.load(.acquire)) sched.yield();
+    while (true) {
+        const old = arch.toggleInterrupts(false);
+        lifecycle_gate.lock.lock();
+        const parked = lifecycle_gate.listener_count == 1;
+        lifecycle_gate.lock.unlock();
+        _ = arch.toggleInterrupts(old);
+        if (parked) break;
+        sched.yield();
+    }
+    expectBusy(child); // A blocked worker is live, not permission to free.
+    if (worker.deinit()) |_| fail("destroyed blocked thread") else |err| check(err == error.Busy, "blocked thread destruction wrong error");
+    check(!child.exited.load(.acquire), "premature process completion");
+    check(@as(*u64, @ptrFromInt(physical + vmm.hhdm_offset)).* == first, "fork changed parent map");
+
+    // Hold a listener on the embedded exit event. Completion must wake it and
+    // reap must reject it until the resumed wait scope releases the event.
+    exit_event = &child.event;
+    _ = spawn(&exitObserver, 0, &event_done);
+    while (true) {
+        const old = arch.toggleInterrupts(false);
+        child.event.lock.lock();
+        const registered = child.event.waiter_count == 1;
+        child.event.lock.unlock();
+        _ = arch.toggleInterrupts(old);
+        if (registered) break;
+        sched.yield();
+    }
+    lifecycle_gate.trigger(false);
+    check(child.waitExited() == 37, "process exit status");
+    join(&lifecycle_done);
+    join(&event_done);
+    check(child.threads.items.len == 0, "completion before thread detachment");
+    check(lifecycle_gate.listener_count == 0 and lifecycle_gate.waiter_count == 0, "stale thread event listener");
+    check(child.event.waiter_count == 0, "exit event wait not released");
+    child.deinit() catch fail("child reap");
+    check(parent.children.items.len == 0 and parent.child_events.items.len == 0, "child/event unlink");
+    parent.deinit() catch fail("parent owned map reap");
+
+    const orphan_parent = sched.Process.init(null, null) catch fail("orphan parent");
+    const orphan = sched.Process.init(orphan_parent, null) catch fail("orphan fork");
+    orphan_parent.deinit() catch fail("orphan parent reap");
+    check(orphan.parent == null, "parent dangling after reap");
+    // Cancellation exercises complete stack/FPU cleanup without entering CR3.
+    const cancelled = sched.Thread.initKernelForProcess(orphan, &yieldWorker, null, 1) catch fail("cancelled thread");
+    cancelled.deinit() catch fail("unstarted thread cancellation");
+    check(orphan.waitExited() == 0 and orphan.threads.items.len == 0, "cancelled thread detach");
+    // A completed, threadless process is still Busy while its embedded event
+    // is borrowed by a blocking waiter (not just while it has live threads).
+    var orphan_events = [_]*event.Event{&orphan.event};
+    check(event.awaitEvents(&orphan_events, false) != null, "cancel completion event");
+    event_done.reclaimed.store(false, .release);
+    exit_event = &orphan.event;
+    _ = spawn(&exitObserver, 0, &event_done);
+    while (true) {
+        const old = arch.toggleInterrupts(false);
+        orphan.event.lock.lock();
+        const registered = orphan.event.waiter_count == 1;
+        orphan.event.lock.unlock();
+        _ = arch.toggleInterrupts(old);
+        if (registered) break;
+        sched.yield();
+    }
+    expectBusy(orphan);
+    orphan.event.trigger(false);
+    join(&event_done);
+    orphan.deinit() catch fail("orphan reap");
+    check(sched.processes.items.len == process_count, "process registry leak");
+    check(sched.kernel_process.threads.items.len == kernel_threads, "kernel thread registry leak");
+    serial.print("UBIK SELFTEST process/create/fork/exit/reap PASS\n", .{});
+}
+
 pub fn run(_: ?*anyopaque) callconv(.c) void {
     check(cpuId() == 0, "controller CPU pinning");
     serial.print("UBIK SELFTEST START cpus={d} fpu={s}\n", .{
@@ -202,6 +344,7 @@ pub fn run(_: ?*anyopaque) callconv(.c) void {
     serial.print("UBIK SELFTEST mapping/remap/unmap/TLB/reclaim PASS mode={s}\n", .{
         if (smp.cpus.len > 1) @as([]const u8, "cross-CPU") else "local",
     });
+    lifecycleTests(remote);
     for (&completions) |*done| check(done.reclaimed.load(.acquire), "live worker at PASS");
     arch.disableInterrupts();
     serial.print("UBIK SELFTEST PASS\n", .{});

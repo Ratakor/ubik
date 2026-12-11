@@ -167,7 +167,11 @@ pub const AddressSpace = struct {
         pmm.free(@intFromPtr(pml) - hhdm_offset, 1);
     }
 
+    /// Caller must prevent future activation and retire all CPUs first. Process
+    /// ownership guarantees this by detaching only after IST/CR3 retirement.
     pub fn deinit(self: *AddressSpace) void {
+        std.debug.assert(self != kaddr_space);
+        std.debug.assert(arch.readRegister("cr3") != self.cr3());
         const interrupt_state = lockVmm(&range_lock);
         defer unlockVmm(&range_lock, interrupt_state);
         self.deinitLocked();

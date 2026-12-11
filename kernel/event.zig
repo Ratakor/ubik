@@ -16,6 +16,8 @@ pub const Event = struct {
     pending: usize = 0,
     listeners: [max_events]Listener = undefined,
     listener_count: usize = 0,
+    // Includes awakened waiters until awaitEvents has finished touching this event.
+    waiter_count: usize = 0,
 
     pub fn trigger(self: *Event, drop: bool) void {
         const old_state = arch.toggleInterrupts(false);
@@ -41,10 +43,16 @@ pub fn init() void {
     }
 }
 
-pub fn awaitEvents(events: []*Event, blocking: bool) ?union { ev: *Event, i: usize } {
+/// The caller must stabilize the input slice while it is copied. Event objects
+/// remain pinned through cleanup, including after another event wakes the thread.
+pub fn awaitEvents(wait_set: []*Event, blocking: bool) ?union { ev: *Event, i: usize } {
+    if (wait_set.len == 0 or wait_set.len > max_events) @panic("invalid event wait set size");
+    // Do not retain a borrowed ArrayList backing slice across a context switch.
+    var original: [max_events]*Event = undefined;
+    const events = original[0..wait_set.len];
+    @memcpy(events, wait_set);
     // Keep the caller's order for result indices, but always acquire event locks
     // in address order. Reject duplicates before attempting any lock acquisition.
-    if (events.len == 0 or events.len > max_events) @panic("invalid event wait set size");
     var storage: [max_events]*Event = undefined;
     const ordered = storage[0..events.len];
     @memcpy(ordered, events);
@@ -74,6 +82,7 @@ pub fn awaitEvents(events: []*Event, blocking: bool) ?union { ev: *Event, i: usi
     for (events, 0..) |event, i| {
         event.listeners[event.listener_count] = .{ .thread = thread, .which = i };
         event.listener_count += 1;
+        event.waiter_count += 1;
     }
     sched.beginEventWait(thread);
     unlockEvents(ordered);
@@ -84,6 +93,7 @@ pub fn awaitEvents(events: []*Event, blocking: bool) ?union { ev: *Event, i: usi
     defer unlockEvents(ordered);
     const which = sched.eventWaitResult(thread);
     for (events) |event| {
+        event.waiter_count -= 1;
         for (event.listeners[0..event.listener_count], 0..) |listener, i| {
             if (listener.thread == thread) {
                 event.listener_count -= 1;
