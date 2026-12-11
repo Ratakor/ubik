@@ -13,6 +13,13 @@ const vmm = root.vmm;
 const vfs = @import("vfs.zig");
 const Event = @import("event.zig").Event;
 const SpinLock = root.SpinLock;
+const self_test = if (@hasDecl(root, "kernel_self_test")) root.kernel_self_test else false;
+
+/// Test-only publication after IST-stack reclamation; never a borrowed Thread pointer.
+pub const TestCompletion = struct {
+    reclaimed: std.atomic.Value(bool) = .init(false),
+    stack_pages: usize = 0,
+};
 
 // TODO: merge Process and Thread
 
@@ -92,6 +99,8 @@ pub const Process = struct {
 
 pub const Thread = struct {
     tid: usize,
+    self_test_cpu: if (self_test) ?usize else void = if (self_test) null else {},
+    self_test_completion: if (self_test) ?*TestCompletion else void = if (self_test) null else {},
     lock: SpinLock = .{},
     process: *Process,
     ctx: arch.Context,
@@ -364,7 +373,11 @@ fn nextThread() ?*Thread {
             // Walk the queue once so a busy winner cannot hide runnable work.
             var candidate = thread;
             while (true) {
-                if (candidate.lock.tryLock()) return candidate;
+                const eligible = if (comptime self_test)
+                    candidate.self_test_cpu == null or candidate.self_test_cpu.? == smp.thisCpu().id
+                else
+                    true;
+                if (eligible and candidate.lock.tryLock()) return candidate;
                 candidate = candidate.run_next orelse running_threads.?;
                 if (candidate == thread) return null;
             }
@@ -482,7 +495,15 @@ fn schedHandler(ctx: *arch.Context) callconv(.{ .x86_64_sysv = .{} }) void {
         cpu.tss.ist2 = cpu.tss.rsp0;
         if (dying) {
             vmm.switchPageTable(vmm.kaddr_space.cr3());
+            const completion = if (comptime self_test) current_thread.self_test_completion else null;
+            const pages = if (comptime self_test) current_thread.stacks.items.len * Thread.stack_pages else 0;
             current_thread.deinit();
+            if (comptime self_test) {
+                if (completion) |done| {
+                    done.stack_pages = pages;
+                    done.reclaimed.store(true, .release);
+                }
+            }
         } else {
             current_thread.lock.unlock();
         }

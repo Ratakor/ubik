@@ -5,8 +5,7 @@ fn concat(b: *std.Build, slices: []const []const u8) []u8 {
     return std.mem.concat(b.allocator, u8, slices) catch @panic("OOM");
 }
 
-fn buildKernel(b: *std.Build) *std.Build.Step.Compile {
-    const arch = b.option(std.Target.Cpu.Arch, "arch", "The target CPU architecture") orelse .x86_64;
+fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Step.Compile {
     var target_query: std.Target.Query = .{
         .cpu_arch = arch,
         .os_tag = .freestanding,
@@ -30,7 +29,7 @@ fn buildKernel(b: *std.Build) *std.Build.Step.Compile {
     }
 
     const target = b.resolveTargetQuery(target_query);
-    const optimize = b.standardOptimizeOption(.{});
+
     const limine = b.createModule(.{
         .root_source_file = b.path("lib/limine/limine.zig"),
         .omit_frame_pointer = false,
@@ -44,20 +43,20 @@ fn buildKernel(b: *std.Build) *std.Build.Step.Compile {
         .target = target,
         .optimize = optimize,
         .code_model = if (arch == .x86_64) .kernel else .default,
-        .strip = b.option(bool, "strip", "Strip the kernel") orelse switch (optimize) {
-            .debug, .safe => false,
-            .fast, .small => true,
-        },
+        .strip = strip,
         .omit_frame_pointer = false,
         .red_zone = false,
         .stack_check = false,
     });
     const kernel = b.addExecutable(.{
-        .name = "kernel.elf",
+        .name = if (self_test) "kernel-self-test.elf" else "kernel.elf",
         .root_module = root_module,
         // The interrupt stubs use LLVM inline-assembly constraints.
         .use_llvm = true,
     });
+    const options = b.addOptions();
+    options.addOption(bool, "self_test", self_test);
+    kernel.root_module.addOptions("build_options", options);
     kernel.root_module.addImport("limine", limine);
     kernel.root_module.addImport("ubik", ubik);
     kernel.pie = true;
@@ -139,8 +138,8 @@ fn findModules(b: *std.Build) []const u8 {
     return std.mem.join(b.allocator, " ", modules.items) catch @panic("OOM");
 }
 
-fn buildImage(b: *std.Build, image_name: []const u8) *std.Build.Step.Run {
-    const image_dir = ".zig-cache/image_root/";
+fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Compile, self_test: bool) *std.Build.Step.Run {
+    const image_dir = if (self_test) ".zig-cache/image_root-self-test/" else ".zig-cache/image_root/";
 
     // zig fmt: off
     const image_params = &[_][]const u8{
@@ -149,7 +148,8 @@ fn buildImage(b: *std.Build, image_name: []const u8) *std.Build.Step.Run {
             "make -C limine && ",
             "mkdir -p ", image_dir, " && ",
             "tar -cf ", image_dir, "base.tar base && ",
-            "cp zig-out/bin/kernel.elf limine.conf limine/limine-bios.sys ",
+            "cp \"$1\" ", image_dir, "kernel.elf && ",
+            "cp limine.conf limine/limine-bios.sys ",
                 "limine/limine-bios-cd.bin limine/limine-uefi-cd.bin ",
                 findModules(b), image_dir, " && ",
             "mkdir -p ", image_dir, "EFI/BOOT && ",
@@ -163,10 +163,13 @@ fn buildImage(b: *std.Build, image_name: []const u8) *std.Build.Step.Run {
             "./limine/limine bios-install ", image_name, " && ",
             "rm -rf ", image_dir,
         }),
+        "build-image",
     };
     // zig fmt: on
 
-    return b.addSystemCommand(image_params);
+    const command = b.addSystemCommand(image_params);
+    command.addFileArg(kernel.getEmittedBin());
+    return command;
 }
 
 fn buildHostTests(b: *std.Build) void {
@@ -223,14 +226,27 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    const kernel = buildKernel(b);
+    const cpu_arch = b.option(std.Target.Cpu.Arch, "arch", "The target CPU architecture") orelse .x86_64;
+    const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip the kernel") orelse switch (optimize) {
+        .debug, .safe => false,
+        .fast, .small => true,
+    };
+    const kernel = buildKernel(b, false, cpu_arch, optimize, strip);
     b.installArtifact(kernel);
     buildHostTests(b);
+
+    const test_kernel = buildKernel(b, true, .x86_64, optimize, strip);
+    const test_image = "ubik-self-test-x86_64.iso";
+    const test_image_cmd = buildImage(b, test_image, test_kernel, true);
+    const test_run = b.addSystemCommand(&.{ "python3", "tools/test_kernel.py", test_image });
+    test_run.step.dependOn(&test_image_cmd.step);
+    b.step("test-kernel", "Run bounded QEMU kernel self-tests (1/4 CPUs, FXSAVE/XSAVE)").dependOn(&test_run.step);
 
     const arch = @tagName(kernel.root_module.resolved_target.?.result.cpu.arch);
     const image_name = concat(b, &[_][]const u8{ "ubik-", arch, ".iso" });
     const image_step = b.step("image", "Build the image");
-    const image_cmd = buildImage(b, image_name);
+    const image_cmd = buildImage(b, image_name, kernel, false);
     image_cmd.step.dependOn(b.getInstallStep());
     image_step.dependOn(&image_cmd.step);
 

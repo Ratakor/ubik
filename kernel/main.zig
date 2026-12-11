@@ -22,6 +22,7 @@ const lib = @import("lib.zig");
 pub const SpinLock = lib.SpinLock;
 pub const term = lib.term;
 
+pub const kernel_self_test = @import("build_options").self_test;
 pub const panic = std.debug.FullPanic(debug.panic);
 pub const std_options: std.Options = .{
     .page_size_min = pmm.page_size,
@@ -78,16 +79,20 @@ export fn _start() noreturn {
     debug.init();
     serial.init();
     arch.init();
+    // Install fallback IRQ handlers before VMM and scheduler vector handlers.
+    event.init();
     pmm.init();
     vmm.init();
     acpi.init();
-    event.init(); // TODO + futex
+
     // syscall.init(); // TODO
     sched.init();
     smp.init();
     time.init();
 
-    const kernel_thread = sched.Thread.initKernel(&main, null, 1) catch unreachable;
+    const entry = if (kernel_self_test) &@import("self_test.zig").run else &main;
+    const kernel_thread = sched.Thread.initKernel(entry, null, 1) catch unreachable;
+    if (comptime kernel_self_test) kernel_thread.self_test_cpu = 0;
     sched.enqueue(kernel_thread) catch unreachable;
 
     arch.enableInterrupts();
