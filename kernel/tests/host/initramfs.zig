@@ -3,7 +3,7 @@ const std = @import("std");
 const ubik = @import("ubik");
 const initramfs = @import("../../fs/initramfs.zig");
 const vfs = @import("../../vfs.zig");
-const tar = @import("../host/tar.zig");
+const tar = @import("../archive.zig");
 const testing = std.testing;
 
 pub const arch = struct {};

@@ -454,6 +454,7 @@ pub fn run(_: ?*anyopaque) callconv(.c) void {
         if (smp.cpus.len > 1) @as([]const u8, "cross-CPU") else "local",
     });
     lifecycleTests(remote);
+    @import("boot.zig").run();
     userspaceTests(remote);
     @import("scheduler.zig").run();
     @import("vmm.zig").run();

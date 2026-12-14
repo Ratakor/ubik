@@ -165,6 +165,7 @@ fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Com
         "/bin/sh", "-c",
         concat(b, &[_][]const u8{
             "make -C limine && ",
+            "rm -rf ", image_dir, " && ",
             "mkdir -p ", image_dir, " && ",
             "mkdir -p ", image_dir, "archive_root && ",
             "cp -R base/. ", image_dir, "archive_root/ && ",
@@ -199,6 +200,8 @@ fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Com
 
 fn buildHostTests(b: *std.Build) void {
     const test_step = b.step("test", "Run host kernel regression tests");
+    const driver_tests = b.addSystemCommand(&.{ "python3", "tests/boot_driver.py" });
+    test_step.dependOn(&driver_tests.step);
     const runtime_tests = b.addTest(.{
         .name = "soft-float-rt",
         .root_module = b.createModule(.{
@@ -287,6 +290,9 @@ pub fn build(b: *std.Build) void {
     const image_cmd = buildImage(b, image_name, kernel, false);
     image_cmd.step.dependOn(b.getInstallStep());
     image_step.dependOn(&image_cmd.step);
+    const boot_run = b.addSystemCommand(&.{ "python3", "tests/boot.py", image_name });
+    boot_run.step.dependOn(&image_cmd.step);
+    b.step("test-boot", "Boot the production image and verify archive-backed init").dependOn(&boot_run.step);
 
     const run_step = b.step("run", "Run the image with qemu");
     const nodisplay = b.option(bool, "nodisplay", "Disable display for qemu") orelse false;
