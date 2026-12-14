@@ -62,6 +62,7 @@ def main():
                 "UBIK SELFTEST userspace/ELF/stack/syscalls/protection/reap PASS",
                 "UBIK SELFTEST stress/threads PASS",
                 f"UBIK SELFTEST stress/events PASS mode={mode}",
+                f"UBIK SELFTEST stress/VMM PASS mode={mode}",
                 "UBIK SELFTEST PASS",
             ]
             valid = (not timed_out and status == 33
