@@ -323,6 +323,45 @@ test "private fork isolates ownership through unmap and offset refault" {
     try std.testing.expect(!pmm.owns(copy));
 }
 
+test "unmap reclaims empty tables without disturbing neighboring mappings" {
+    setup();
+    defer teardown();
+    const space = try vmm.AddressSpace.init();
+    defer space.deinit();
+    const baseline = pmm.live;
+    for ([_]u64{ base, 1 << 30, 1 << 39 }) |address| {
+        _ = try mapping(space, address, 1, rw, private);
+        try space.munmap(address, page);
+        try std.testing.expectEqual(baseline, pmm.live);
+    }
+
+    const neighbor = try mapping(space, base + page, 1, rw, private);
+    const with_neighbor = pmm.live;
+    for ([_]u64{ base, base + (1 << 21), base + (1 << 30), base + (1 << 39) }) |address| {
+        _ = try mapping(space, address, 1, rw, private);
+        try space.munmap(address, page);
+        try std.testing.expectEqual(with_neighbor, pmm.live);
+        try std.testing.expectEqual(neighbor, try space.virt2phys(base + page));
+    }
+    try space.munmap(base + page, page);
+    try std.testing.expectEqual(baseline, pmm.live);
+}
+
+test "unmap preserves non-present PROT_NONE neighbors until ownership ends" {
+    setup();
+    defer teardown();
+    const space = try vmm.AddressSpace.init();
+    defer space.deinit();
+    const baseline = pmm.live;
+    const hidden = try mapping(space, base, 1, PROT.NONE, private);
+    _ = try mapping(space, base + page, 1, rw, private);
+    try space.munmap(base + page, page);
+    try std.testing.expectEqual(hidden, (try space.virt2pte(base, false)).getAddress());
+    try std.testing.expect(pmm.owns(hidden));
+    try space.munmap(base, page);
+    try std.testing.expectEqual(baseline, pmm.live);
+}
+
 test "munmap crosses adjacent ranges and holes" {
     setup();
     defer teardown();

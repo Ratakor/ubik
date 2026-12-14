@@ -299,9 +299,39 @@ pub const AddressSpace = struct {
         };
 
         const pte = try self.virt2pte(vaddr, false);
-        if (!pte.present) return error.NotMapped;
+        // PROT_NONE leaves are non-present but still retain backing ownership.
+        if (@as(u64, @bitCast(pte.*)) == 0) return error.NotMapped;
         pte.* = @bitCast(@as(u64, 0));
         self.flush(vaddr);
+        self.pruneEmptyTables(vaddr);
+    }
+
+    // The address-space lock is held. Kernel ancestors are shared across roots
+    // and must remain pinned; only privately owned lower-half tables are pruned.
+    fn pruneEmptyTables(self: *AddressSpace, vaddr: u64) void {
+        if (vaddr >= 0x800000000000) return;
+        var parents: [3]*PTE = undefined;
+        var tables: [3][*]PTE = undefined;
+        var table: [*]PTE = self.pml4;
+        for ([_]u6{ 39, 30, 21 }, 0..) |shift, level| {
+            parents[level] = &table[(vaddr >> shift) & 0x1ff];
+            table = parents[level].getNextLevel(false) catch return;
+            tables[level] = table;
+        }
+        var first: usize = tables.len;
+        while (first > 0) {
+            const entries = tables[first - 1][0..512];
+            const empty = for (entries) |entry| {
+                if (@as(u64, @bitCast(entry)) != 0) break false;
+            } else true;
+            if (!empty) break;
+            first -= 1;
+            parents[first].* = @bitCast(@as(u64, 0));
+        }
+        if (first == tables.len) return;
+        // Retire cached paging structures on every CPU before reusing tables.
+        self.flush(vaddr);
+        for (tables[first..]) |retired| pmm.free(@intFromPtr(retired) - hhdm_offset, 1);
     }
 
     inline fn mapSection(self: *AddressSpace, comptime section: []const u8, flags: u64) void {
