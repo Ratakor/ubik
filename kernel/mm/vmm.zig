@@ -252,17 +252,24 @@ pub const AddressSpace = struct {
     }
 
     pub fn virt2pte(self: *const AddressSpace, vaddr: u64, allocate: bool) MapError!*PTE {
-        const pml4_idx = (vaddr & (0x1ff << 39)) >> 39;
-        const pml3_idx = (vaddr & (0x1ff << 30)) >> 30;
-        const pml2_idx = (vaddr & (0x1ff << 21)) >> 21;
-        const pml1_idx = (vaddr & (0x1ff << 12)) >> 12;
-
-        const pml4 = self.pml4;
-        const pml3 = try pml4[pml4_idx].getNextLevel(allocate);
-        const pml2 = try pml3[pml3_idx].getNextLevel(allocate);
-        const pml1 = try pml2[pml2_idx].getNextLevel(allocate);
-
-        return &pml1[pml1_idx];
+        var table: [*]PTE = self.pml4;
+        var created: [3]struct { parent: *PTE, physical: u64 } = undefined;
+        var count: usize = 0;
+        errdefer {
+            for (created[0..count]) |entry| entry.parent.* = @bitCast(@as(u64, 0));
+            if (count != 0) self.flush(vaddr);
+            for (created[0..count]) |entry| pmm.free(entry.physical, 1);
+        }
+        for ([_]u6{ 39, 30, 21 }) |shift| {
+            const parent = &table[(vaddr >> shift) & 0x1ff];
+            const existed = parent.present;
+            table = try parent.getNextLevel(allocate);
+            if (!existed) {
+                created[count] = .{ .parent = parent, .physical = parent.getAddress() };
+                count += 1;
+            }
+        }
+        return &table[(vaddr >> 12) & 0x1ff];
     }
 
     pub fn virt2phys(self: *const AddressSpace, vaddr: u64) MapError!u64 {
@@ -275,7 +282,6 @@ pub const AddressSpace = struct {
         const interrupt_state = lockVmm(&self.lock);
         defer unlockVmm(&self.lock, interrupt_state);
 
-        // TODO: when virt2pte fails the memory it allocated is not freed
         const pte = try self.virt2pte(vaddr, true);
         if (pte.present) return error.AlreadyMapped;
         pte.* = @bitCast(paddr | flags);
@@ -352,7 +358,7 @@ pub const AddressSpace = struct {
         return @intFromPtr(self.pml4) - hhdm_offset;
     }
 
-    fn flush(self: *AddressSpace, vaddr: u64) void {
+    fn flush(self: *const AddressSpace, vaddr: u64) void {
         const old_state = lockVmm(&shootdown_lock);
         defer unlockVmm(&shootdown_lock, old_state);
 
@@ -440,10 +446,14 @@ pub const AddressSpace = struct {
         var mapped: usize = 0;
         errdefer {
             var offset: usize = 0;
-            while (offset < mapped) : (offset += page_size) {
-                const pte = self.virt2pte(base + offset, false) catch unreachable;
+            // Include the current page: its destination tables may exist even
+            // when allocating the corresponding shadow tables failed.
+            while (offset <= mapped and offset < length) : (offset += page_size) {
+                const address = base + offset;
+                const pte = self.virt2pte(address, false) catch continue;
                 pte.* = @bitCast(@as(u64, 0));
-                self.flush(base + offset);
+                self.flush(address);
+                self.pruneEmptyTables(address);
             }
         }
         while (mapped < length) : (mapped += page_size) {

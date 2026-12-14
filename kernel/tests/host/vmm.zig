@@ -70,6 +70,7 @@ pub const pmm = struct {
     var used: [256]bool = @splat(false);
     var live: usize = 0;
     var budget: ?usize = null;
+    var required_invalidations: ?usize = null;
 
     pub fn alloc(pages: usize, comptime zero: bool) ?u64 {
         if (budget) |remaining| {
@@ -90,6 +91,7 @@ pub const pmm = struct {
         return null;
     }
     pub fn free(address: u64, pages: usize) void {
+        if (required_invalidations) |minimum| std.debug.assert(arch.invalidations >= minimum);
         const start = (address - @intFromPtr(&storage)) / page;
         std.debug.assert(address % page == 0);
         for (used[start .. start + pages]) |*busy| {
@@ -108,6 +110,7 @@ fn setup() void {
     std.debug.assert(pmm.live == 0);
 
     pmm.budget = null;
+    pmm.required_invalidations = null;
     arch.interrupts = true;
     arch.cr3 = 0;
     arch.invalidations = 0;
@@ -511,29 +514,60 @@ test "fault OOM releases both locks without losing backing ownership" {
     try space.munmap(base, page);
 }
 
-test "mapping OOM rolls back translations and leaves pages caller owned" {
-    // At a page-table boundary, failures exercise rollback after the first leaf.
-    for (0..11) |budget| {
+test "raw mapping OOM immediately rolls back every new table" {
+    for (0..4) |budget| {
         setup();
         defer teardown();
         const space = try vmm.AddressSpace.init();
         defer space.deinit();
-        const physical = pmm.alloc(2, true).?;
-        const address = (1 << 21) - page;
+        const physical = pmm.alloc(1, true).?;
+        defer pmm.free(physical, 1);
+        const baseline = pmm.live;
+        arch.cr3 = space.cr3();
+        defer arch.cr3 = 0;
+        // Partial table allocations must be invalidated before PMM can reuse them.
+        pmm.required_invalidations = if (budget == 1 or budget == 2) arch.invalidations + 1 else null;
         pmm.budget = budget;
-        const result = space.mmapRange(address, physical, 2 * page, rw, private);
+        const result = space.mapPage(base, physical, 1);
         pmm.budget = null;
         if (result) |_| {
-            try space.munmap(address, 2 * page);
+            try space.unmapPage(base, true);
         } else |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expectEqual(@as(usize, 0), space.mmap_ranges.items.len);
-            try std.testing.expectError(error.NotMapped, space.virt2phys(address));
-            try std.testing.expectError(error.NotMapped, space.virt2phys(address + page));
-            try std.testing.expect(pmm.owns(physical));
-            try std.testing.expect(pmm.owns(physical + page));
-            pmm.free(physical, 2);
+            try std.testing.expectError(error.NotMapped, space.virt2phys(base));
         }
+        try std.testing.expectEqual(baseline, pmm.live);
+        try std.testing.expect(pmm.owns(physical));
         try unlocked(space);
+    }
+}
+
+test "mapping OOM rolls back translations and leaves pages caller owned" {
+    // Cross each table boundary to exercise rollback after a completed leaf.
+    for ([_]u64{ (1 << 21) - page, (1 << 30) - page, (1 << 39) - page }) |address| {
+        for (0..16) |budget| {
+            setup();
+            defer teardown();
+            const space = try vmm.AddressSpace.init();
+            defer space.deinit();
+            const physical = pmm.alloc(2, true).?;
+            const baseline = pmm.live;
+            pmm.budget = budget;
+            const result = space.mmapRange(address, physical, 2 * page, rw, private);
+            pmm.budget = null;
+            if (result) |_| {
+                try space.munmap(address, 2 * page);
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expectEqual(@as(usize, 0), space.mmap_ranges.items.len);
+                try std.testing.expectError(error.NotMapped, space.virt2phys(address));
+                try std.testing.expectError(error.NotMapped, space.virt2phys(address + page));
+                try std.testing.expect(pmm.owns(physical));
+                try std.testing.expect(pmm.owns(physical + page));
+                try std.testing.expectEqual(baseline, pmm.live);
+                pmm.free(physical, 2);
+            }
+            try unlocked(space);
+        }
     }
 }
