@@ -323,7 +323,7 @@ fn userPeer(_: ?*anyopaque) callconv(.c) void {
 fn userspaceTests(remote: usize) void {
     const userspace = @import("../userspace.zig");
     const count = sched.processes.items.len;
-    if (userspace.create(@embedFile("init_elf"), &.{"invalid\x00argument"}, &.{})) |_| {
+    if (userspace.createFromFile(root.vfs.root_node, "/bin/init", &.{"invalid\x00argument"}, &.{})) |_| {
         fail("accepted invalid user stack string");
     } else |err| check(err == error.EmbeddedNul, "user construction rollback error");
     check(sched.processes.items.len == count, "failed user construction leaked process");
@@ -343,7 +343,7 @@ fn userspaceTests(remote: usize) void {
     };
     for (cases) |case| {
         var argv = [_][]const u8{ "init", case.mode orelse "" };
-        const process = userspace.create(@embedFile("init_elf"), argv[0..if (case.mode == null) @as(usize, 1) else 2], &.{"UBIK=1"}) catch fail("user ELF/stack construction");
+        const process = userspace.createFromFile(root.vfs.root_node, "/bin/init", argv[0..if (case.mode == null) @as(usize, 1) else 2], &.{"UBIK=1"}) catch fail("user ELF/stack construction");
         const thread = process.threads.items[0];
         thread.self_test_cpu = remote;
         user_done = .{};
@@ -373,6 +373,7 @@ fn userspaceTests(remote: usize) void {
 
 pub fn run(_: ?*anyopaque) callconv(.c) void {
     check(cpuId() == 0, "controller CPU pinning");
+    @import("../boot.zig").init() catch fail("boot archive mount");
     serial.print("UBIK SELFTEST START cpus={d} fpu={s}\n", .{
         smp.cpus.len, if (arch.cpu.use_xsave) @as([]const u8, "XSAVE") else "FXSAVE",
     });

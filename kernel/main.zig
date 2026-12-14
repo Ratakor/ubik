@@ -15,7 +15,7 @@ pub const sched = @import("sched.zig");
 pub const smp = @import("smp.zig");
 pub const time = @import("time.zig");
 pub const vfs = @import("vfs.zig");
-const tmpfs = @import("fs/tmpfs.zig");
+const boot = @import("boot.zig");
 const ps2 = @import("ps2.zig");
 const TTY = @import("TTY.zig");
 const HeapAllocator = @import("mm/HeapAllocator.zig");
@@ -106,16 +106,11 @@ fn main(_: ?*anyopaque) callconv(.c) void {
     std.log.debug("in main with cpu {}", .{smp.thisCpu().id});
     arch.enableInterrupts();
 
-    // TODO: filesystem
-    // vfs.init();
-    // tmpfs.init();
-    // vfs.mount(vfs.root_node, null, "/", "tmpfs") catch unreachable;
+    boot.init() catch |err| std.debug.panic("Cannot mount boot archive: {}", .{err});
 
     // TODO: pci
     // TODO: expand the minimal serial write/yield/exit syscall interface
     // TODO: basic IPC
-
-    // TODO: load /bin/init from VFS instead of embedding the static image
 
     // move these to userspace
     // TODO: server with posix syscalls
@@ -133,16 +128,6 @@ fn main(_: ?*anyopaque) callconv(.c) void {
         boot_info.version,
     }) catch unreachable;
 
-    // Exercise kernel-thread startup and automatic exit before userspace init.
-    inline for (0..10) |i| {
-        const thread = sched.Thread.initKernel(&dummy, null, 1) catch unreachable;
-        thread.tid = i;
-        std.log.debug("enqueuing thread {}", .{i});
-        sched.enqueue(thread) catch unreachable;
-    }
-    // time.nanosleep(std.time.ns_per_s);
-    // try tty0.?.writer().print("Hello, World!\n", .{});
-
     arch.disableInterrupts();
     std.log.debug("cpu model: {}", .{smp.thisCpu().cpu_model});
     std.log.debug("cpu family: {}", .{smp.thisCpu().cpu_family});
@@ -152,19 +137,13 @@ fn main(_: ?*anyopaque) callconv(.c) void {
     std.log.debug("cpu name: {s}", .{cpu_name_slice});
     arch.enableInterrupts();
 
-    const init = userspace.spawn(@embedFile("init_elf"), &.{"init"}, &.{"UBIK=1"}) catch |err|
-        std.debug.panic("Cannot start userspace init: {}", .{err});
+    serial.print("UBIK BOOT launching /bin/init\n", .{});
+    const init = userspace.spawnFromFile(vfs.root_node, "/bin/init", &.{"init"}, &.{"UBIK=1"}) catch |err|
+        std.debug.panic("Cannot start /bin/init: {}", .{err});
     const status = init.waitExited();
     init.deinit() catch |err| std.debug.panic("Cannot reap init: {}", .{err});
     std.log.info("init exited with status {d}", .{status});
     if (status != 0) @panic("userspace init failed");
+    serial.print("UBIK BOOT init exited: status=0\n", .{});
     sched.die();
-}
-
-fn dummy(_: ?*anyopaque) callconv(.c) void {
-    arch.disableInterrupts();
-    const cpu = smp.thisCpu();
-    std.log.debug("in dummy with cpu {} and thread {*}", .{ cpu.id, cpu.current_thread });
-    arch.enableInterrupts();
-    // for (0..10_000) |_| {}
 }

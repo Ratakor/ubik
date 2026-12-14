@@ -59,9 +59,7 @@ fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimi
     kernel.root_module.addOptions("build_options", options);
     kernel.root_module.addImport("limine", limine);
     kernel.root_module.addImport("ubik", ubik);
-    if (arch == .x86_64) kernel.root_module.addAnonymousImport("init_elf", .{
-        .root_source_file = buildUserProgram(b).getEmittedBin(),
-    });
+
     kernel.pie = true;
 
     kernel.lto = .none;
@@ -168,7 +166,12 @@ fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Com
         concat(b, &[_][]const u8{
             "make -C limine && ",
             "mkdir -p ", image_dir, " && ",
-            "tar --format=ustar -cf ", image_dir, "base.tar -C base . && ",
+            "mkdir -p ", image_dir, "archive_root && ",
+            "cp -R base/. ", image_dir, "archive_root/ && ",
+            "mkdir -p ", image_dir, "archive_root/bin && ",
+            "cp \"$2\" ", image_dir, "archive_root/bin/init && ",
+            "tar --format=ustar -cf ", image_dir, "base.tar -C ", image_dir, "archive_root . && ",
+            "rm -rf ", image_dir, "archive_root && ",
             "cp \"$1\" ", image_dir, "kernel.elf && ",
             "cp limine.conf limine/limine-bios.sys ",
                 "limine/limine-bios-cd.bin limine/limine-uefi-cd.bin ",
@@ -190,6 +193,7 @@ fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Com
 
     const command = b.addSystemCommand(image_params);
     command.addFileArg(kernel.getEmittedBin());
+    command.addFileArg(buildUserProgram(b).getEmittedBin());
     return command;
 }
 
