@@ -494,24 +494,34 @@ test "permissions reject disallowed faults and preserve IRQ and lock state" {
     try space.munmap(base, protections.len * page);
 }
 
-test "fault OOM releases both locks without losing backing ownership" {
-    setup();
-    defer teardown();
-    const space = try vmm.AddressSpace.init();
-    defer space.deinit();
-    const physical = try mapping(space, base, 1, rw, private);
-    const shadow = space.mmap_ranges.items[0].global.shadow_addr_space;
-    try space.unmapPage(base, true);
-    try shadow.unmapPage(base, true);
-    pmm.free(physical, 1);
-    pmm.budget = 0;
-    try std.testing.expectError(error.OutOfMemory, fault(space, base + 23, 0));
-    pmm.budget = null;
-    try unlocked(space);
-    try std.testing.expectError(error.NotMapped, space.virt2phys(base));
-    try fault(space, base + 23, 0);
-    try std.testing.expect(pmm.owns(try space.virt2phys(base)));
-    try space.munmap(base, page);
+test "fault OOM releases locks and rolls back local and shadow tables" {
+    for (0..8) |budget| {
+        setup();
+        defer teardown();
+        const space = try vmm.AddressSpace.init();
+        defer space.deinit();
+        const physical = try mapping(space, base, 1, rw, private);
+        const shadow = space.mmap_ranges.items[0].global.shadow_addr_space;
+        try space.unmapPage(base, true);
+        try shadow.unmapPage(base, true);
+        pmm.free(physical, 1);
+        const baseline = pmm.live;
+        pmm.budget = budget;
+        const result = fault(space, base + 23, 0);
+        pmm.budget = null;
+        if (result) |_| {} else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(baseline, pmm.live);
+            try std.testing.expectError(error.NotMapped, space.virt2phys(base));
+            try std.testing.expectError(error.NotMapped, shadow.virt2phys(base));
+            try fault(space, base + 23, 0);
+        }
+        try unlocked(space);
+        const resolved = try space.virt2phys(base);
+        try std.testing.expect(pmm.owns(resolved));
+        try std.testing.expectEqual(@as(u8, 0), bytes(resolved)[23]);
+        try space.munmap(base, page);
+    }
 }
 
 test "raw mapping OOM immediately rolls back every new table" {

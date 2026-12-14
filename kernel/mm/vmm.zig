@@ -673,7 +673,10 @@ pub fn handlePageFault(cr2: u64, reason: PageFaultError) !void {
         addr_space.flush(page);
         return;
     }
-    const shadow = try local.global.shadow_addr_space.virt2pte(page, true);
+    errdefer addr_space.pruneEmptyTables(page);
+    const shadow_space = local.global.shadow_addr_space;
+    const shadow = try shadow_space.virt2pte(page, true);
+    errdefer shadow_space.pruneEmptyTables(page);
     if (!shadow.present) {
         if (!local.flags.ANONYMOUS) @panic("TODO: map files");
         const physical = pmm.alloc(1, true) orelse return error.OutOfMemory;
