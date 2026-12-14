@@ -60,6 +60,8 @@ def main():
                 f"UBIK SELFTEST mapping/remap/unmap/TLB/reclaim PASS mode={mode}",
                 "UBIK USER hello",
                 "UBIK SELFTEST userspace/ELF/stack/syscalls/protection/reap PASS",
+                "UBIK SELFTEST stress/threads PASS",
+                f"UBIK SELFTEST stress/events PASS mode={mode}",
                 "UBIK SELFTEST PASS",
             ]
             valid = (not timed_out and status == 33
