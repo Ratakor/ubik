@@ -168,7 +168,7 @@ fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Com
         concat(b, &[_][]const u8{
             "make -C limine && ",
             "mkdir -p ", image_dir, " && ",
-            "tar -cf ", image_dir, "base.tar base && ",
+            "tar --format=ustar -cf ", image_dir, "base.tar -C base . && ",
             "cp \"$1\" ", image_dir, "kernel.elf && ",
             "cp limine.conf limine/limine-bios.sys ",
                 "limine/limine-bios-cd.bin limine/limine-uefi-cd.bin ",
@@ -225,7 +225,7 @@ fn buildHostTests(b: *std.Build) void {
         .optimize = .debug,
         .omit_frame_pointer = false,
     });
-    const Suite = enum { lock, vmm, io, elf, syscall };
+    const Suite = enum { lock, vmm, io, elf, syscall, tar, initramfs };
     for (std.enums.values(Suite)) |suite| {
         const harness = b.createModule(.{
             .root_source_file = b.path("kernel/tests.zig"),

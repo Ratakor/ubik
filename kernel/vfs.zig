@@ -11,9 +11,11 @@ pub const DirectoryEntry = ubik.dirent; // TODO: why lol?
 pub const DefaultError = error{
     OperationNotSupported,
     FileNotFound,
+    ReadOnlyFileSystem,
 } || std.mem.Allocator.Error || std.Io.UnexpectedError;
 pub const OpenError = std.Io.File.OpenError || DefaultError;
-pub const ReadError = std.Io.File.ReadPositionalError || DefaultError;
+pub const ReadError = std.Io.File.ReadPositionalError || DefaultError || error{ InvalidOffset, IsDir };
+pub const LookupError = DefaultError || error{ NotDirectory, InvalidPath };
 pub const ReadDirError = ReadError || error{IsNotDir};
 pub const ReadLinkError = ReadError || error{IsNotLink};
 pub const WriteError = std.Io.File.WritePositionalError || DefaultError;
@@ -49,6 +51,8 @@ pub const Node = struct {
     // symlink_target: ?[]u8 = null,
 
     pub const VTable = struct {
+        lookup: *const fn (directory: *Node, name: []const u8) LookupError!*Node = unsupportedLookup,
+
         // read_vnode
         // write_vnode
         // remove_vnode
@@ -123,6 +127,10 @@ pub const Node = struct {
         chown: *const fn (node: *Node, uid: ubik.uid_t, gid: ubik.gid_t) DefaultError!void = @ptrCast(&stubFn),
         truncate: *const fn (node: *Node, length: usize) DefaultError!void = @ptrCast(&stubFn),
         stat: *const fn (node: *Node, statbuf: *ubik.Stat) StatError!void = @ptrCast(&stubFn),
+
+        fn unsupportedLookup(_: *Node, _: []const u8) LookupError!*Node {
+            return error.OperationNotSupported;
+        }
 
         fn stubFn() !void {
             return error.OperationNotSupported;
@@ -371,8 +379,55 @@ pub var root_node: *Node = undefined;
 var vfs_lock: SpinLock = .{};
 var dev_id_counter: ubik.dev_t = 0;
 
-pub fn init() void {
-    root_node = Node.init(undefined, "", undefined, undefined) catch unreachable; // TODO
+/// The mounted root and its borrowed file data must remain pinned while in use.
+pub fn init(node: *Node) void {
+    std.debug.assert(node.kind == .directory);
+    root_node = node;
+}
+
+/// Resolve an absolute path in a pinned tree. Symlinks and traversal components
+/// are deliberately unsupported by the read-only boot filesystem.
+pub fn lookupAt(start: *Node, path: []const u8) LookupError!*Node {
+    if (path.len == 0 or path[0] != '/' or
+        std.mem.indexOfScalar(u8, path, 0) != null or
+        std.mem.indexOf(u8, path, "//") != null) return error.InvalidPath;
+    var node = start;
+    if (path.len == 1) return node;
+    const trailing = path[path.len - 1] == '/';
+    const end = path.len - @intFromBool(trailing);
+    var components = std.mem.splitScalar(u8, path[1..end], '/');
+    while (components.next()) |component| {
+        if (component.len == 0 or std.mem.eql(u8, component, ".") or
+            std.mem.eql(u8, component, "..")) return error.InvalidPath;
+        if (node.kind != .directory) return error.NotDirectory;
+        node = try node.vtable.lookup(node, component);
+    }
+    if (trailing and node.kind != .directory) return error.NotDirectory;
+    return node;
+}
+
+pub fn lookup(path: []const u8) LookupError!*Node {
+    return lookupAt(root_node, path);
+}
+
+/// Read an immutable, pinned file with an explicit allocation bound. The caller
+/// owns the returned buffer; short reads are retried, premature EOF is an error.
+pub fn readFileAt(allocator: std.mem.Allocator, start: *Node, path: []const u8, limit: usize) ![]u8 {
+    const node = try lookupAt(start, path);
+    if (node.kind == .directory) return error.IsDir;
+    if (node.kind != .file) return error.OperationNotSupported;
+    const size = std.math.cast(usize, node.stat.size) orelse return error.InvalidFileSize;
+    if (size > limit) return error.FileTooBig;
+    const bytes = try allocator.alloc(u8, size);
+    errdefer allocator.free(bytes);
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const count = try node.read(bytes[offset..], @intCast(offset));
+        if (count == 0) return error.UnexpectedEndOfFile;
+        if (count > bytes.len - offset) return error.InvalidRead;
+        offset += count;
+    }
+    return bytes;
 }
 
 pub fn registerFileSystem(name: []const u8, mountFn: MountFn) !void {
