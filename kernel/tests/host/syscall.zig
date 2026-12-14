@@ -1,6 +1,6 @@
 //! Standalone host harness: no privileged instructions or host IO in the syscall.
 const std = @import("std");
-const syscall = @import("syscall.zig");
+const syscall = @import("../../syscall.zig");
 
 const page = 4096;
 const address = 0x400000;

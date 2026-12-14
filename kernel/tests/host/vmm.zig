@@ -3,7 +3,7 @@
 //! The runner re-exports this module so kernel @import("root") sees the mocks.
 const std = @import("std");
 const ubik = @import("ubik");
-pub const vmm = @import("vmm.zig");
+pub const vmm = @import("../../mm/vmm.zig");
 pub const SpinLock = @import("lock").SpinLock;
 pub const allocator = std.testing.allocator;
 const page = pmm.page_size;
@@ -149,7 +149,7 @@ test "page allocator honors alignment and reclaims trimmed and resized pages" {
     const baseline = pmm.live;
     const page_allocator: std.mem.Allocator = .{
         .ptr = undefined,
-        .vtable = &@import("PageAllocator.zig").vtable,
+        .vtable = &@import("../../mm/PageAllocator.zig").vtable,
     };
     inline for (.{ 1, page, 4 * page }) |alignment| {
         const memory = try page_allocator.alignedAlloc(u8, .fromByteUnits(alignment), 2 * page + 17);
@@ -183,7 +183,7 @@ test "heap allocator restores IRQs and reclaims small and large backing allocati
         defer arch.interrupts = true;
         const baseline = pmm.live;
         defer std.testing.expectEqual(baseline, pmm.live) catch @panic("heap backing page leak");
-        var heap: @import("HeapAllocator.zig") = .{};
+        var heap: @import("../../mm/HeapAllocator.zig") = .{};
         defer {
             std.testing.expectEqual(.ok, heap.deinit()) catch @panic("heap allocator leak");
             std.testing.expectEqual(enabled, arch.interrupts) catch @panic("heap deinit changed IRQ state");
@@ -248,7 +248,7 @@ test "heap allocator first allocation OOM preserves IRQs and releases its lock" 
         defer teardown();
         defer arch.interrupts = true;
         const baseline = pmm.live;
-        var heap: @import("HeapAllocator.zig") = .{};
+        var heap: @import("../../mm/HeapAllocator.zig") = .{};
         defer {
             std.testing.expectEqual(.ok, heap.deinit()) catch @panic("heap allocator leak");
             std.testing.expectEqual(baseline, pmm.live) catch @panic("heap backing page leak");

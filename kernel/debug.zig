@@ -118,7 +118,7 @@ pub fn panic(msg: []const u8, ret_addr: ?usize) noreturn {
     serial.print(fmt, .{msg});
     printStackIterator(&serial.writer, stack_iter);
     if (comptime @hasDecl(root, "kernel_self_test")) {
-        if (comptime root.kernel_self_test) @import("self_test.zig").fail("kernel panic");
+        if (comptime root.kernel_self_test) @import("tests/guest.zig").fail("kernel panic");
     }
 
     if (root.tty0) |tty| {

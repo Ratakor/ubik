@@ -6,8 +6,8 @@ const sched = root.sched;
 const smp = root.smp;
 const pmm = root.pmm;
 const vmm = root.vmm;
-const serial = @import("serial.zig");
-const event = @import("event.zig");
+const serial = @import("../serial.zig");
+const event = @import("../event.zig");
 const ubik = @import("ubik");
 const Atomic = std.atomic.Value;
 
@@ -275,7 +275,7 @@ fn userPeer(_: ?*anyopaque) callconv(.c) void {
 }
 
 fn userspaceTests(remote: usize) void {
-    const userspace = @import("userspace.zig");
+    const userspace = @import("../userspace.zig");
     const count = sched.processes.items.len;
     if (userspace.create(@embedFile("init_elf"), &.{"invalid\x00argument"}, &.{})) |_| {
         fail("accepted invalid user stack string");

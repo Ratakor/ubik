@@ -1,0 +1,12 @@
+//! Host test entry point: keep the module root at kernel/ for production imports.
+pub const harness = switch (@import("test_options").suite) {
+    .lock => @import("tests/host/lock.zig"),
+    .vmm => @import("tests/host/vmm.zig"),
+    .io => @import("tests/host/io.zig"),
+    .elf => @import("tests/host/elf.zig"),
+    .syscall => @import("tests/host/syscall.zig"),
+};
+
+comptime {
+    _ = harness;
+}

@@ -1,6 +1,6 @@
 //! Shared host runner. Explicit exports expose each harness to kernel root imports.
 const std = @import("std");
-const harness = @import("harness");
+const harness = @import("harness").harness;
 
 pub const arch = harness.arch;
 pub const vmm = harness.vmm;

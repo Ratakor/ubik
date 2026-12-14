@@ -92,7 +92,7 @@ export fn _start() noreturn {
     smp.init();
     time.init();
 
-    const entry = if (kernel_self_test) &@import("self_test.zig").run else &main;
+    const entry = if (kernel_self_test) &@import("tests/guest.zig").run else &main;
     const kernel_thread = sched.Thread.initKernel(entry, null, 1) catch unreachable;
     if (comptime kernel_self_test) kernel_thread.self_test_cpu = 0;
     sched.enqueue(kernel_thread) catch unreachable;

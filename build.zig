@@ -196,7 +196,7 @@ fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Com
 fn buildHostTests(b: *std.Build) void {
     const test_step = b.step("test", "Run host kernel regression tests");
     const runtime_tests = b.addTest(.{
-        .name = "soft_float_rt_test",
+        .name = "soft-float-rt",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/soft_float_rt.zig"),
             .target = b.graph.host,
@@ -205,7 +205,7 @@ fn buildHostTests(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
     const stack_tests = b.addTest(.{
-        .name = "user_stack_test",
+        .name = "user-stack",
         .root_module = b.createModule(.{
             .root_source_file = b.path("kernel/user_stack.zig"),
             .target = b.graph.host,
@@ -225,21 +225,25 @@ fn buildHostTests(b: *std.Build) void {
         .optimize = .debug,
         .omit_frame_pointer = false,
     });
-    for ([_][]const u8{ "kernel/lib/lock_test.zig", "kernel/mm/vmm_test.zig", "kernel/io_test.zig", "kernel/elf_test.zig", "kernel/syscall_test.zig" }) |source| {
+    const Suite = enum { lock, vmm, io, elf, syscall };
+    for (std.enums.values(Suite)) |suite| {
         const harness = b.createModule(.{
-            .root_source_file = b.path(source),
+            .root_source_file = b.path("kernel/tests.zig"),
             .target = b.graph.host,
             .optimize = .debug,
             .omit_frame_pointer = false,
         });
+        const options = b.addOptions();
+        options.addOption(Suite, "suite", suite);
+        harness.addOptions("test_options", options);
         // The custom runner is the root; its imports use this module's table.
         harness.addImport("harness", harness);
         harness.addImport("ubik", ubik);
         harness.addImport("lock", lock);
         const tests = b.addTest(.{
-            .name = std.fs.path.stem(source),
+            .name = @tagName(suite),
             .root_module = harness,
-            .test_runner = .{ .path = b.path("kernel/test_runner.zig"), .mode = .simple },
+            .test_runner = .{ .path = b.path("kernel/tests/runner.zig"), .mode = .simple },
         });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
@@ -269,7 +273,7 @@ pub fn build(b: *std.Build) void {
     const test_kernel = buildKernel(b, true, .x86_64, optimize, strip);
     const test_image = "ubik-self-test-x86_64.iso";
     const test_image_cmd = buildImage(b, test_image, test_kernel, true);
-    const test_run = b.addSystemCommand(&.{ "python3", "tools/test_kernel.py", test_image });
+    const test_run = b.addSystemCommand(&.{ "python3", "tests/kernel.py", test_image });
     test_run.step.dependOn(&test_image_cmd.step);
     b.step("test-kernel", "Run bounded QEMU kernel self-tests (1/4 CPUs, FXSAVE/XSAVE)").dependOn(&test_run.step);
 
@@ -313,6 +317,7 @@ pub fn build(b: *std.Build) void {
         b.path("kernel"),
         b.path("lib"),
         b.path("tools"),
+        b.path("tests"),
         b.path("build.zig"),
     } }).step);
 

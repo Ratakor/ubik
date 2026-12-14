@@ -1,11 +1,11 @@
 //! Host-only tests of the production serial, TTY, terminal and debug modules.
-//! buildHostTests uses kernel/test_runner.zig to re-export the mocks below.
+//! The shared runner re-exports the mocks below.
 const std = @import("std");
 const builtin = @import("builtin");
-const serial = @import("serial.zig");
-const debug = @import("debug.zig");
-const TTY = @import("TTY.zig");
-pub const term = @import("lib/term.zig");
+const serial = @import("../../serial.zig");
+const debug = @import("../../debug.zig");
+const TTY = @import("../../TTY.zig");
+pub const term = @import("../../lib/term.zig");
 pub const SpinLock = @import("lock").SpinLock;
 
 pub const arch = struct {

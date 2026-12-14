@@ -1,9 +1,9 @@
 //! Host-only ELF harness: real VMM/SpinLock, private fake PMM, no privileged IO.
-//! Uses kernel/test_runner.zig, whose root exports these mocks. No vmm_test import.
+//! The shared runner exports these mocks independently of the VMM harness.
 const std = @import("std");
 const ubik = @import("ubik");
-const elf = @import("elf.zig");
-pub const vmm = @import("mm/vmm.zig");
+const elf = @import("../../elf.zig");
+pub const vmm = @import("../../mm/vmm.zig");
 pub const SpinLock = @import("lock").SpinLock;
 pub const allocator = std.testing.allocator;
 const page = pmm.page_size;
