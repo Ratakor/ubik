@@ -299,6 +299,49 @@ test "sparse page tables deinit and fork skip absent branches and leaves" {
     }
 }
 
+test "fork allocation failures preserve source ownership and reclaim child storage" {
+    for ([_]ubik.MAP{ private, shared }) |flags| {
+        for ([_]i32{ rw, PROT.NONE }) |prot| {
+            for (0..20) |budget| {
+                setup();
+                defer teardown();
+                const parent = try vmm.AddressSpace.init();
+                defer parent.deinit();
+                const address = (1 << 21) - page;
+                const physical = try mapping(parent, address, 2, prot, flags);
+                bytes(physical)[17] = 0xa5;
+                bytes(physical + page)[23] = 0x5a;
+                const baseline = pmm.live;
+                pmm.budget = budget;
+                const result = parent.fork();
+                pmm.budget = null;
+                if (result) |child| {
+                    const shadow = child.mmap_ranges.items[0].global.shadow_addr_space;
+                    const copy = try shadow.virt2phys(address);
+                    try std.testing.expectEqual(flags.TYPE == .SHARED, copy == physical);
+                    try std.testing.expectEqual(@as(u8, 0xa5), bytes(copy)[17]);
+                    if (prot == PROT.NONE) {
+                        try std.testing.expectError(error.NotMapped, child.virt2phys(address));
+                    } else {
+                        try std.testing.expectEqual(copy, try child.virt2phys(address));
+                    }
+                    child.deinit();
+                } else |err| {
+                    try std.testing.expectEqual(error.OutOfMemory, err);
+                }
+                try std.testing.expectEqual(baseline, pmm.live);
+                try std.testing.expectEqual(@as(usize, 1), parent.mmap_ranges.items.len);
+                try std.testing.expect(pmm.owns(physical) and pmm.owns(physical + page));
+                try std.testing.expectEqual(physical, (try parent.virt2pte(address, false)).getAddress());
+                try std.testing.expectEqual(physical + page, (try parent.virt2pte(address + page, false)).getAddress());
+                try std.testing.expectEqual(@as(u8, 0xa5), bytes(physical)[17]);
+                try std.testing.expectEqual(@as(u8, 0x5a), bytes(physical + page)[23]);
+                try unlocked(parent);
+            }
+        }
+    }
+}
+
 test "private fork isolates ownership through unmap and offset refault" {
     setup();
     defer teardown();
