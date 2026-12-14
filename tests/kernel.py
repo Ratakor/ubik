@@ -54,6 +54,7 @@ def main():
                 f"UBIK SELFTEST START cpus={cpus} fpu={fpu}",
                 "UBIK SELFTEST preemption PASS",
                 "UBIK SELFTEST threads/yield/exit/reclaim PASS",
+                "UBIK SELFTEST tickets/block/wake/reclaim PASS",
                 "UBIK SELFTEST process/create/fork/exit/reap PASS",
                 f"UBIK SELFTEST event PASS mode={mode} waiter={1 if cpus > 1 else 0} waker=0",
                 f"UBIK SELFTEST mapping/remap/unmap/TLB/reclaim PASS mode={mode}",

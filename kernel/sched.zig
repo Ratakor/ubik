@@ -152,6 +152,7 @@ pub const Thread = struct {
     process: *Process,
     ctx: arch.Context,
 
+    // Immutable after construction; capacity remains reserved while blocked.
     tickets: usize,
 
     enqueued: bool,
@@ -244,6 +245,7 @@ pub const Thread = struct {
     fn allocate(process: *Process, tickets: usize) !*Thread {
         if (process.exited.load(.acquire)) return error.ProcessExited;
         if (tickets == 0) return error.InvalidTickets;
+        const reservation = try std.math.add(usize, reserved_tickets, tickets);
         const thread = try root.allocator.create(Thread);
         errdefer root.allocator.destroy(thread);
         thread.* = .{
@@ -272,6 +274,7 @@ pub const Thread = struct {
         thread.ctx.rflags = @bitCast(arch.RFlags{ .IF = 1 });
         thread.kernel_stack = try thread.allocateStack();
         thread.pf_stack = try thread.allocateStack();
+        reserved_tickets = reservation;
         return thread;
     }
 
@@ -282,6 +285,7 @@ pub const Thread = struct {
         self.stacks.deinit(root.allocator);
         const fpu: [*]align(arch.cpu.fpu_storage_alignment) u8 = @ptrFromInt(self.fpu_storage);
         root.allocator.free(fpu[0..arch.cpu.fpu_storage_size]);
+        reserved_tickets -= self.tickets;
         root.allocator.destroy(self);
     }
 
@@ -326,6 +330,9 @@ pub const Thread = struct {
 };
 
 var next_tid: std.atomic.Value(usize) = .init(0);
+// lifecycle_lock protects admission through destruction, not just runnable work.
+// A blocked thread must always be able to rejoin the runnable ticket total.
+var reserved_tickets: usize = 0;
 // Lifecycle lists are not protected by sched_lock. Never acquire this lock
 // while holding sched_lock; waiters must service synchronous VMM shootdowns.
 var lifecycle_lock: SpinLock = .{};

@@ -123,6 +123,52 @@ fn unmap() void {
     } else |err| check(err == error.NotMapped, "unexpected unmap error");
 }
 
+var ticket_gate: event.Event = .{};
+var ticket_done: sched.TestCompletion = .{};
+
+fn ticketWaiter(_: ?*anyopaque) callconv(.c) void {
+    var events = [_]*event.Event{&ticket_gate};
+    _ = event.awaitEvents(&events, true);
+}
+
+fn ticketTests(remote: usize) void {
+    check(sched.kernel_process.threads.items.len == 1, "ticket test requires only the controller");
+    const old = arch.toggleInterrupts(false);
+    const weight = std.math.maxInt(usize) - sched.currentThread().tickets;
+    _ = arch.toggleInterrupts(old);
+    // Repeat at the limit: reclamation must release the previous reservation.
+    for (0..2) |_| {
+        ticket_done.reclaimed.store(false, .release);
+        const waiter = sched.Thread.initKernel(&ticketWaiter, null, weight) catch fail("ticket-limit waiter");
+        waiter.self_test_cpu = remote;
+        waiter.self_test_completion = &ticket_done;
+        sched.enqueue(waiter) catch fail("ticket-limit enqueue");
+        while (true) {
+            const previous = arch.toggleInterrupts(false);
+            ticket_gate.lock.lock();
+            const registered = ticket_gate.listener_count == 1;
+            ticket_gate.lock.unlock();
+            const parked = registered and waiter.lock.tryLock();
+            if (parked) waiter.lock.unlock();
+            _ = arch.toggleInterrupts(previous);
+            if (parked) break;
+            sched.yield();
+        }
+        if (sched.Thread.initKernel(&ticketWaiter, null, 1)) |unexpected| {
+            unexpected.deinit() catch fail("ticket-limit cleanup");
+            fail("blocked thread lost its ticket reservation");
+        } else |err| check(err == error.Overflow, "ticket-limit admission wrong error");
+        ticket_gate.trigger(false);
+        join(&ticket_done);
+        check(ticket_gate.listener_count == 0 and ticket_gate.waiter_count == 0, "ticket-limit stale waiter");
+    }
+    const cancelled = sched.Thread.initKernel(&ticketWaiter, null, weight) catch fail("cancelled ticket-limit waiter");
+    cancelled.deinit() catch fail("ticket-limit cancellation");
+    const replacement = sched.Thread.initKernel(&ticketWaiter, null, weight) catch fail("cancelled ticket reservation leaked");
+    replacement.deinit() catch fail("replacement ticket-limit cancellation");
+    serial.print("UBIK SELFTEST tickets/block/wake/reclaim PASS\n", .{});
+}
+
 const owned_address: u64 = 0x400000;
 var lifecycle_gate: event.Event = .{};
 var lifecycle_started: Atomic(bool) = .init(false);
@@ -281,6 +327,12 @@ fn userspaceTests(remote: usize) void {
         fail("accepted invalid user stack string");
     } else |err| check(err == error.EmbeddedNul, "user construction rollback error");
     check(sched.processes.items.len == count, "failed user construction leaked process");
+    // Stack validation fails after thread allocation reserved its tickets.
+    const old = arch.toggleInterrupts(false);
+    const weight = std.math.maxInt(usize) - sched.currentThread().tickets;
+    _ = arch.toggleInterrupts(old);
+    const probe = sched.Thread.initKernel(&ticketWaiter, null, weight) catch fail("failed user construction leaked ticket reservation");
+    probe.deinit() catch fail("rollback ticket probe cancellation");
     const Case = struct { mode: ?[]const u8, status: i32 };
     const cases = [_]Case{
         .{ .mode = null, .status = 0 },
@@ -337,6 +389,7 @@ pub fn run(_: ?*anyopaque) callconv(.c) void {
     serial.print("UBIK SELFTEST threads/yield/exit/reclaim PASS\n", .{});
 
     const remote: usize = if (smp.cpus.len > 1) 1 else 0;
+    ticketTests(remote);
     const worker = spawn(&reader, remote, &completions[9]);
     // Observe both listener registration and release of the running-thread lock.
     // Thus trigger cannot take the pending-event shortcut or race a still-running waiter.
