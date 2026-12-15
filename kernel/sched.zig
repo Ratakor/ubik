@@ -11,6 +11,7 @@ const smp = root.smp;
 const pmm = root.pmm;
 const vmm = root.vmm;
 const vfs = @import("vfs.zig");
+const fd = @import("fd.zig");
 const Event = @import("event.zig").Event;
 const UserStack = @import("user_stack.zig");
 const ElfAux = @import("elf.zig").AuxVal;
@@ -48,7 +49,7 @@ pub const Process = struct {
     cwd: ?*vfs.Node,
     umask: ubik.mode_t,
     fds_lock: SpinLock,
-    fds: std.ArrayListUnmanaged(*vfs.FileDescriptor),
+    fds: fd.Table,
 
     exited: std.atomic.Value(bool),
     exit_status: i32,
@@ -64,7 +65,10 @@ pub const Process = struct {
             return error.UnsupportedAddressSpace;
         if (parent) |p| {
             if (p.exited.load(.acquire)) return error.ProcessExited;
-            if (p.cwd != null or p.fds.items.len != 0) return error.UnsupportedInheritance;
+            p.fds_lock.lock();
+            const has_descriptors = !p.fds.isEmpty();
+            p.fds_lock.unlock();
+            if (p.cwd != null or has_descriptors) return error.UnsupportedInheritance;
         }
         const process = try root.allocator.create(Process);
         errdefer root.allocator.destroy(process);
@@ -91,7 +95,7 @@ pub const Process = struct {
             .cwd = null,
             .umask = if (parent) |p| p.umask else ubik.S.IWGRP | ubik.S.IWOTH,
             .fds_lock = .{},
-            .fds = .empty,
+            .fds = .{},
             .exited = .init(false),
             .exit_status = 0,
         };
@@ -123,8 +127,8 @@ pub const Process = struct {
         if (self == kernel_process or self.threads.items.len != 0 or
             self.event.waiter_count != 0 or self.event.listener_count != 0)
             return error.Busy;
-        // VFS has no descriptor/cwd release API yet.
-        if (self.cwd != null or self.fds.items.len != 0) return error.UnsupportedResources;
+        // Working-directory ownership is still unsupported.
+        if (self.cwd != null) return error.UnsupportedResources;
         if (self.parent) |parent| {
             removePointer(*Process, &parent.children, self);
             removePointer(*Event, &parent.child_events, &self.event);
@@ -135,7 +139,7 @@ pub const Process = struct {
         self.threads.deinit(root.allocator);
         self.children.deinit(root.allocator);
         self.child_events.deinit(root.allocator);
-        self.fds.deinit(root.allocator);
+        self.fds.clear();
         // Unlock the embedded event before releasing its backing allocation.
         self.event.lock.unlock();
         event_locked = false;
@@ -322,6 +326,9 @@ pub const Thread = struct {
         removePointer(*Thread, &process.threads, self);
         self.destroyStorage();
         if (process.threads.items.len == 0 and process != kernel_process) {
+            process.fds_lock.lock();
+            process.fds.clear();
+            process.fds_lock.unlock();
             process.exit_status = status;
             process.exited.store(true, .release);
             process.event.trigger(false);

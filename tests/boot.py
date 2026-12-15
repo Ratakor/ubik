@@ -14,6 +14,7 @@ import time
 MARKERS = (
     b"UBIK BOOT archive mounted: base.tar",
     b"UBIK BOOT launching /bin/init",
+    b"UBIK USER files PASS",
     b"UBIK USER hello",
     b"UBIK BOOT init exited: status=0",
 )

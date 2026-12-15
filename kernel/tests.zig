@@ -8,6 +8,7 @@ pub const harness = switch (@import("test_options").suite) {
     .tar => @import("tests/host/tar.zig"),
     .initramfs => @import("tests/host/initramfs.zig"),
     .thread => @import("tests/host/thread.zig"),
+    .fd => @import("tests/host/fd.zig"),
 };
 
 comptime {

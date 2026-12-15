@@ -215,11 +215,15 @@ fn lifecycleTests(remote: usize) void {
     expectBusy(sched.kernel_process);
     const parent = sched.Process.init(null, null) catch fail("fresh process");
     check(parent.addr_space != vmm.kaddr_space, "fresh space ownership");
-    check(parent.cwd == null and parent.fds.items.len == 0 and parent.user == 0 and parent.group == 0, "process initialized resources");
+    check(parent.cwd == null and parent.fds.isEmpty() and parent.user == 0 and parent.group == 0, "process initialized resources");
     check(parent.event.pending == 0 and parent.event.listener_count == 0, "process initialized event");
     const physical = pmm.alloc(1, true) orelse fail("process map allocation");
     @as(*u64, @ptrFromInt(physical + vmm.hhdm_offset)).* = first;
     parent.addr_space.mmapRange(owned_address, physical, pmm.page_size, ubik.PROT.READ | ubik.PROT.WRITE, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }) catch fail("process owned map");
+    const init_node = root.vfs.lookup("/bin/init") catch fail("descriptor inheritance fixture");
+    const descriptor = parent.fds.open(init_node) catch fail("descriptor inheritance open");
+    if (sched.Process.init(parent, null)) |_| fail("inherited unsupported file descriptors") else |err| check(err == error.UnsupportedInheritance, "descriptor inheritance wrong error");
+    parent.fds.close(descriptor) catch fail("descriptor inheritance close");
     const child = sched.Process.init(parent, null) catch fail("process fork");
     check(child.parent == parent and parent.children.items.len == 1 and
         parent.child_events.items[0] == &child.event, "child publication");
@@ -365,6 +369,7 @@ fn userspaceTests(remote: usize) void {
             join(&user_peer_done);
         }
         check(process.threads.items.len == 0, "user thread not reclaimed");
+        check(process.fds.isEmpty(), "exited user process retained descriptors");
         process.deinit() catch fail("user process reap");
     }
     check(sched.processes.items.len == count, "user process registry leak");

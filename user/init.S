@@ -66,6 +66,7 @@ aux_done:
     je fault_io
     jmp failed
 normal:
+    call file_tests
     mov $1, %eax
     mov $1, %edi
     lea message(%rip), %rsi
@@ -117,7 +118,252 @@ exit:
     int $0x80
     ud2
 .size _start, .-_start
+
+.type file_tests, @function
+file_tests:
+    sub $8192, %rsp
+    mov %rsp, %rbx
+    and $-4096, %rbx
+    add $4094, %rbx /* Four-byte reads straddle two reserved stack pages. */
+
+    mov $2, %eax
+    lea file_path(%rip), %rdi
+    xor %esi, %esi
+    xor %edx, %edx
+    int $0x80
+    cmp $3, %rax
+    jne failed
+
+    /* A rejected destination must not consume the ELF magic. */
+    xor %eax, %eax
+    mov $3, %edi
+    lea _start(%rip), %rsi
+    mov $4, %edx
+    int $0x80
+    cmp $-14, %rax
+    jne failed
+    xor %eax, %eax
+    mov $3, %edi
+    mov %rbx, %rsi
+    mov $4, %edx
+    int $0x80
+    cmp $4, %rax
+    jne failed
+    cmpl $0x464c457f, (%rbx)
+    jne failed
+    xor %eax, %eax
+    mov $3, %edi
+    mov %rbx, %rsi
+    mov $4, %edx
+    int $0x80
+    cmp $4, %rax
+    jne failed
+    cmpl $0x00010102, (%rbx) /* ELF64, little endian, version 1, System V. */
+    jne failed
+
+    /* Separate opens have independent offsets. */
+    mov $2, %eax
+    lea file_path(%rip), %rdi
+    xor %esi, %esi
+    xor %edx, %edx
+    int $0x80
+    cmp $4, %rax
+    jne failed
+    xor %eax, %eax
+    mov $4, %edi
+    mov %rbx, %rsi
+    mov $4, %edx
+    int $0x80
+    cmp $4, %rax
+    jne failed
+    cmpl $0x464c457f, (%rbx)
+    jne failed
+    mov $3, %eax
+    mov $4, %edi
+    int $0x80
+    test %rax, %rax
+    jnz failed
+    xor %eax, %eax
+    mov $4, %edi
+    mov %rbx, %rsi
+    mov $4, %edx
+    int $0x80
+    cmp $-9, %rax
+    jne failed
+    mov $3, %eax
+    mov $4, %edi
+    int $0x80
+    cmp $-9, %rax
+    jne failed
+    mov $3, %eax
+    mov $3, %edi
+    int $0x80
+    test %rax, %rax
+    jnz failed
+    mov $2, %eax
+    lea file_path(%rip), %rdi
+    xor %esi, %esi
+    xor %edx, %edx
+    int $0x80
+    cmp $3, %rax
+    jne failed
+
+    xor %eax, %eax
+    mov $3, %edi
+    movabs $0xffffffff80000000, %rsi
+    xor %edx, %edx
+    int $0x80
+    test %rax, %rax
+    jnz failed
+    xor %eax, %eax
+    mov $3, %edi
+    movabs $0xffffffff80000000, %rsi
+    mov $4, %edx
+    int $0x80
+    cmp $-14, %rax
+    jne failed
+    xor %eax, %eax
+    mov $3, %edi
+    mov %rbx, %rsi
+    mov $65537, %edx
+    int $0x80
+    cmp $-22, %rax
+    jne failed
+    xor %eax, %eax
+    mov $35, %edi
+    mov %rbx, %rsi
+    mov $4, %edx
+    int $0x80
+    cmp $-9, %rax
+    jne failed
+    mov $3, %eax
+    mov $35, %edi
+    int $0x80
+    cmp $-9, %rax
+    jne failed
+
+    /* Serial descriptors are not file slots and cannot be closed. */
+    mov $1, %r12d
+file_close_serial:
+    mov $3, %eax
+    mov %r12, %rdi
+    int $0x80
+    cmp $-9, %rax
+    jne failed
+    inc %r12d
+    cmp $3, %r12d
+    jne file_close_serial
+
+    mov $2, %eax
+    movabs $0xffffffff80000000, %rdi
+    xor %esi, %esi
+    xor %edx, %edx
+    int $0x80
+    cmp $-14, %rax
+    jne failed
+    mov $1, %r12d
+file_readonly_flags:
+    mov $2, %eax
+    lea file_path(%rip), %rdi
+    mov %r12, %rsi
+    xor %edx, %edx
+    int $0x80
+    cmp $-30, %rax
+    jne failed
+    inc %r12d
+    cmp $3, %r12d
+    jne file_readonly_flags
+    mov $2, %eax
+    lea file_path(%rip), %rdi
+    mov $0x100, %esi
+    xor %edx, %edx
+    int $0x80
+    cmp $-22, %rax
+    jne failed
+    mov $2, %eax
+    lea missing_path(%rip), %rdi
+    xor %esi, %esi
+    xor %edx, %edx
+    int $0x80
+    cmp $-2, %rax
+    jne failed
+    mov $2, %eax
+    lea directory_path(%rip), %rdi
+    xor %esi, %esi
+    xor %edx, %edx
+    int $0x80
+    cmp $-21, %rax
+    jne failed
+
+    /* Reopen reset the offset; pointer/length failures must leave it there. */
+    xor %eax, %eax
+    mov $3, %edi
+    mov %rbx, %rsi
+    mov $4, %edx
+    int $0x80
+    cmp $4, %rax
+    jne failed
+    cmpl $0x464c457f, (%rbx)
+    jne failed
+    /* Loaded images are at most 16 MiB; allow one extra read for EOF. */
+    mov $(16*1024*1024/512+1), %r12d
+file_read_to_eof:
+    xor %eax, %eax
+    mov $3, %edi
+    mov %rbx, %rsi
+    mov $512, %edx
+    int $0x80
+    test %rax, %rax
+    jz file_fill_slots
+    cmp $512, %rax /* Unsigned comparison also rejects negative errors. */
+    ja failed
+    dec %r12d
+    jnz file_read_to_eof
+    jmp failed
+
+file_fill_slots:
+    mov $4, %r12d
+file_open_slot:
+    mov $2, %eax
+    lea file_path(%rip), %rdi
+    xor %esi, %esi
+    xor %edx, %edx
+    int $0x80
+    cmp %r12, %rax
+    jne failed
+    inc %r12d
+    cmp $35, %r12d
+    jne file_open_slot
+    mov $2, %eax
+    lea file_path(%rip), %rdi
+    xor %esi, %esi
+    xor %edx, %edx
+    int $0x80
+    cmp $-24, %rax
+    jne failed
+
+    /* Leave all 32 slots open so process exit exercises automatic cleanup. */
+    mov $1, %eax
+    mov $1, %edi
+    lea files_message(%rip), %rsi
+    mov $files_message_end-files_message, %edx
+    int $0x80
+    cmp $files_message_end-files_message, %rax
+    jne failed
+    add $8192, %rsp
+    ret
+.size file_tests, .-file_tests
+
 .section .rodata
+file_path:
+    .asciz "/bin/init"
+missing_path:
+    .asciz "/bin/ubik-file-test-missing"
+directory_path:
+    .asciz "/"
+files_message:
+    .ascii "UBIK USER files PASS\n"
+files_message_end:
 message:
     .ascii "UBIK USER hello\n"
 message_end:
