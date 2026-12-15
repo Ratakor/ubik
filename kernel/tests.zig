@@ -7,6 +7,7 @@ pub const harness = switch (@import("test_options").suite) {
     .syscall => @import("tests/host/syscall.zig"),
     .tar => @import("tests/host/tar.zig"),
     .initramfs => @import("tests/host/initramfs.zig"),
+    .thread => @import("tests/host/thread.zig"),
 };
 
 comptime {

@@ -232,7 +232,7 @@ fn buildHostTests(b: *std.Build) void {
         .optimize = .debug,
         .omit_frame_pointer = false,
     });
-    const Suite = enum { lock, vmm, io, elf, syscall, tar, initramfs };
+    const Suite = enum { lock, vmm, io, elf, syscall, tar, initramfs, thread };
     for (std.enums.values(Suite)) |suite| {
         const harness = b.createModule(.{
             .root_source_file = b.path("kernel/tests.zig"),
