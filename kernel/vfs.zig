@@ -51,7 +51,7 @@ pub const Node = struct {
     // symlink_target: ?[]u8 = null,
 
     pub const VTable = struct {
-        lookup: *const fn (directory: *Node, name: []const u8) LookupError!*Node = unsupportedLookup,
+        lookup: *const fn (directory: *Node, name: []const u8) LookupError!*Node = @ptrCast(&stubFn),
 
         // read_vnode
         // write_vnode
@@ -127,10 +127,6 @@ pub const Node = struct {
         chown: *const fn (node: *Node, uid: ubik.uid_t, gid: ubik.gid_t) DefaultError!void = @ptrCast(&stubFn),
         truncate: *const fn (node: *Node, length: usize) DefaultError!void = @ptrCast(&stubFn),
         stat: *const fn (node: *Node, statbuf: *ubik.Stat) StatError!void = @ptrCast(&stubFn),
-
-        fn unsupportedLookup(_: *Node, _: []const u8) LookupError!*Node {
-            return error.OperationNotSupported;
-        }
 
         fn stubFn() !void {
             return error.OperationNotSupported;
