@@ -21,5 +21,5 @@ pub fn init() !void {
     }
     filesystem = try initramfs.FileSystem.init(root.allocator, archive orelse return error.MissingBootArchive);
     vfs.init(filesystem.?.root);
-    root.serial.print("UBIK BOOT archive mounted: base.tar\n", .{});
+    std.log.debug("boot archive mounted: base.tar", .{});
 }

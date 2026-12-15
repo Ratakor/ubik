@@ -137,13 +137,12 @@ fn main(_: ?*anyopaque) callconv(.c) void {
     std.log.debug("cpu name: {s}", .{cpu_name_slice});
     arch.enableInterrupts();
 
-    serial.print("UBIK BOOT launching /bin/init\n", .{});
+    std.log.debug("launching /bin/init", .{});
     const init = userspace.spawnFromFile(vfs.root_node, "/bin/init", &.{"init"}, &.{"UBIK=1"}) catch |err|
         std.debug.panic("Cannot start /bin/init: {}", .{err});
     const status = init.waitExited();
     init.deinit() catch |err| std.debug.panic("Cannot reap init: {}", .{err});
     std.log.info("init exited with status {d}", .{status});
     if (status != 0) @panic("userspace init failed");
-    serial.print("UBIK BOOT init exited: status=0\n", .{});
     sched.die();
 }

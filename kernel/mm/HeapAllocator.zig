@@ -15,7 +15,7 @@ const HeapAllocator = @This();
 backend: std.heap.DebugAllocator(.{
     .thread_safe = false,
     .stack_trace_frames = 0,
-    .verbose_log = builtin.mode == .debug,
+    .verbose_log = false, // builtin.mode == .debug,
     .backing_allocator_zeroes = false,
     .page_size = pmm.page_size,
 }) = .{ .backing_allocator = .{ .ptr = undefined, .vtable = &PageAllocator.vtable } },
