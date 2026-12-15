@@ -68,6 +68,7 @@ def main():
                 f"UBIK SELFTEST stress/VMM PASS mode={mode}",
                 f"UBIK SELFTEST descriptors/shared PASS mode={mode}",
                 f"UBIK SELFTEST descriptors/reuse PASS mode={mode}",
+                f"UBIK SELFTEST descriptors/exit PASS mode={mode}",
                 "UBIK SELFTEST PASS",
             ]
             valid = (not timed_out and status == 33
