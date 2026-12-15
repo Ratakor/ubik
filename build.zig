@@ -5,7 +5,7 @@ fn concat(b: *std.Build, slices: []const []const u8) []u8 {
     return std.mem.concat(b.allocator, u8, slices) catch @panic("OOM");
 }
 
-fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Step.Compile {
+fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimize: std.builtin.OptimizeMode, strip: bool, serial_logging: bool) *std.Build.Step.Compile {
     var target_query: std.Target.Query = .{
         .cpu_arch = arch,
         .os_tag = .freestanding,
@@ -49,13 +49,14 @@ fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimi
         .stack_check = false,
     });
     const kernel = b.addExecutable(.{
-        .name = if (self_test) "kernel-self-test.elf" else "kernel.elf",
+        .name = if (serial_logging) "kernel-boot.elf" else if (self_test) "kernel-self-test.elf" else "kernel.elf",
         .root_module = root_module,
         // The interrupt stubs use LLVM inline-assembly constraints.
         .use_llvm = true,
     });
     const options = b.addOptions();
     options.addOption(bool, "self_test", self_test);
+    options.addOption(bool, "serial_logging", serial_logging);
     kernel.root_module.addOptions("build_options", options);
     kernel.root_module.addImport("limine", limine);
     kernel.root_module.addImport("ubik", ubik);
@@ -157,8 +158,8 @@ fn findModules(b: *std.Build) []const u8 {
     return std.mem.join(b.allocator, " ", modules.items) catch @panic("OOM");
 }
 
-fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Compile, self_test: bool) *std.Build.Step.Run {
-    const image_dir = if (self_test) ".zig-cache/image_root-self-test/" else ".zig-cache/image_root/";
+fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Compile) *std.Build.Step.Run {
+    const image_dir = b.fmt(".zig-cache/image_root-{s}/", .{kernel.name});
 
     // zig fmt: off
     const image_params = &[_][]const u8{
@@ -273,13 +274,13 @@ pub fn build(b: *std.Build) void {
         .debug, .safe => false,
         .fast, .small => true,
     };
-    const kernel = buildKernel(b, false, cpu_arch, optimize, strip);
+    const kernel = buildKernel(b, false, cpu_arch, optimize, strip, false);
     b.installArtifact(kernel);
     buildHostTests(b);
 
-    const test_kernel = buildKernel(b, true, .x86_64, optimize, strip);
+    const test_kernel = buildKernel(b, true, .x86_64, optimize, strip, false);
     const test_image = "ubik-self-test-x86_64.iso";
-    const test_image_cmd = buildImage(b, test_image, test_kernel, true);
+    const test_image_cmd = buildImage(b, test_image, test_kernel);
     const test_run = b.addSystemCommand(&.{ "python3", "tests/kernel.py", test_image });
     test_run.step.dependOn(&test_image_cmd.step);
     b.step("test-kernel", "Run bounded QEMU kernel self-tests (1/4 CPUs, FXSAVE/XSAVE)").dependOn(&test_run.step);
@@ -287,11 +288,15 @@ pub fn build(b: *std.Build) void {
     const arch = @tagName(kernel.root_module.resolved_target.?.result.cpu.arch);
     const image_name = concat(b, &[_][]const u8{ "ubik-", arch, ".iso" });
     const image_step = b.step("image", "Build the image");
-    const image_cmd = buildImage(b, image_name, kernel, false);
+    const image_cmd = buildImage(b, image_name, kernel);
     image_cmd.step.dependOn(b.getInstallStep());
     image_step.dependOn(&image_cmd.step);
-    const boot_run = b.addSystemCommand(&.{ "python3", "tests/boot.py", image_name });
-    boot_run.step.dependOn(&image_cmd.step);
+    // Exercise the normal entry path with observable logs, including safe builds.
+    const boot_kernel = buildKernel(b, false, cpu_arch, optimize, strip, true);
+    const boot_image = b.fmt("ubik-boot-{s}.iso", .{arch});
+    const boot_image_cmd = buildImage(b, boot_image, boot_kernel);
+    const boot_run = b.addSystemCommand(&.{ "python3", "tests/boot.py", boot_image });
+    boot_run.step.dependOn(&boot_image_cmd.step);
     b.step("test-boot", "Boot the production image and verify archive-backed init").dependOn(&boot_run.step);
 
     const run_step = b.step("run", "Run the image with qemu");

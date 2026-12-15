@@ -51,7 +51,7 @@ def main():
             lines = text.splitlines()
             mode = "cross-CPU" if cpus > 1 else "local"
             required = [
-                "UBIK BOOT archive mounted: base.tar",
+
                 "UBIK SELFTEST boot/archive/VFS/rollback PASS",
                 f"UBIK SELFTEST START cpus={cpus} fpu={fpu}",
                 "UBIK SELFTEST preemption PASS",
@@ -66,6 +66,7 @@ def main():
                 "UBIK SELFTEST stress/threads PASS",
                 f"UBIK SELFTEST stress/events PASS mode={mode}",
                 f"UBIK SELFTEST stress/VMM PASS mode={mode}",
+
                 "UBIK SELFTEST PASS",
             ]
             valid = (not timed_out and status == 33

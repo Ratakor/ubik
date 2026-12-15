@@ -35,6 +35,53 @@ class BootDriver(unittest.TestCase):
         self.assertIsNone(reason)
         self.assertIn(boot.MARKERS[-1], output)
 
+    def test_formatted_debug_and_info_markers_preserve_raw_output(self):
+        for level, color in ((b"debug", b"36"), (b"info", b"32")):
+            with self.subTest(level=level):
+                prefix = b"[    0.000012] \x1b[" + color + b"m" + level + b"\x1b[m: "
+                markers = b"\r\n".join(prefix + marker for marker in boot.MARKERS) + b"\r\n"
+                output, reason = self.run_child(markers, running=True)
+                self.assertIsNone(reason)
+                self.assertEqual(output, markers)
+
+    def test_repeated_formatted_markers_fail(self):
+        prefix = b"[    0.000012] \x1b[36mdebug\x1b[m: "
+        for marker in boot.MARKERS:
+            with self.subTest(marker=marker):
+                # Include both copies in one write, even for the final marker.
+                markers = (marker,) + boot.MARKERS
+                output = b"\r\n".join(prefix + item for item in markers) + b"\r\n"
+                _, reason = self.run_child(output)
+                self.assertIn("2 occurrences", reason)
+
+    def test_other_or_embedded_prefix_is_not_a_final_marker(self):
+        prefixes = (
+            b"[    0.000012] \x1b[33mwarning\x1b[m: ",
+            b"[    0.000012] \x1b[31merror\x1b[m: ",
+            b"[    0.000012] debug@boot: ",
+            b"[    0.000012] info@boot: ",
+            b"debug: ",
+            b"info: ",
+            b"message: [    0.000012] debug: ",
+            b" [    0.000012] info: ",
+            b"[    0.000012] debug: message: ",
+            b"message: ",
+        )
+        for prefix in prefixes:
+            with self.subTest(prefix=prefix):
+                output = b"\n".join(boot.MARKERS[:-1]) + b"\n"
+                output += prefix + boot.MARKERS[-1] + b"\r\n"
+                _, reason = self.run_child(output)
+                self.assertIn("EOF", reason)
+
+    def test_formatted_final_marker_requires_newline_before_deadline(self):
+        prefix = b"[    0.000012] \x1b[32minfo\x1b[m: "
+        markers = b"\r\n".join(prefix + marker for marker in boot.MARKERS)
+        for running in (False, True):
+            with self.subTest(running=running):
+                _, reason = self.run_child(markers, running=running, timeout=0.3)
+                self.assertIn("timeout" if running else "EOF", reason)
+
     def test_eof_without_final_marker_fails(self):
         _, reason = self.run_child(b"\n".join(boot.MARKERS[:-1]) + b"\n")
         self.assertIn("EOF", reason)

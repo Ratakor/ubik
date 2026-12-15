@@ -7,6 +7,7 @@ const serial = @import("serial.zig");
 const smp = root.smp;
 const time = root.time;
 const SpinLock = root.SpinLock;
+const serial_logging = if (@hasDecl(root, "serial_logging")) root.serial_logging else false;
 // Zig 0.16's std.debug.StackIterator is private and its self-unwinder needs
 // hosted I/O. The kernel keeps frame pointers and resolves frames with DWARF.
 const StackIterator = struct {
@@ -89,7 +90,7 @@ pub fn log(
         dmesg_writer.print(fmt, args) catch {};
     }
 
-    if (comptime builtin.mode == .debug) {
+    if (comptime builtin.mode == .debug or serial_logging) {
         serial.print("[{d: >5}.{d:0>6}] ", .{
             @as(usize, @intCast(time.monotonic.sec)),
             @as(usize, @intCast(time.monotonic.nsec)) / std.time.ns_per_ms,

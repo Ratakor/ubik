@@ -25,11 +25,12 @@ pub const SpinLock = lib.SpinLock;
 pub const term = lib.term;
 
 pub const kernel_self_test = @import("build_options").self_test;
+pub const serial_logging = @import("build_options").serial_logging;
 pub const panic = std.debug.FullPanic(debug.panic);
 pub const std_options: std.Options = .{
     .page_size_min = pmm.page_size,
     .page_size_max = pmm.page_size,
-    .log_level = if (builtin.mode == .debug) .debug else .info,
+    .log_level = if (builtin.mode == .debug or serial_logging) .debug else .info,
     .logFn = debug.log,
 };
 

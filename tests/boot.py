@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Boot the production ISO; the final serial marker, not guest exit, is success."""
+"""Boot the test-boot ISO; the final serial marker, not guest exit, is success."""
 import argparse
 import math
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -12,12 +13,20 @@ import time
 
 
 MARKERS = (
-    b"UBIK BOOT archive mounted: base.tar",
-    b"UBIK BOOT launching /bin/init",
+    b"boot archive mounted: base.tar",
+    b"launching /bin/init",
     b"UBIK USER files PASS",
     b"UBIK USER hello",
-    b"UBIK BOOT init exited: status=0",
+    b"init exited with status 0",
 )
+
+ANSI_ESCAPE = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+LOG_PREFIX = re.compile(rb"^\[ *[0-9]+\.[0-9]{6}\] (?:debug|info): ")
+
+
+def normalize_line(line):
+    line = ANSI_ESCAPE.sub(b"", line.removesuffix(b"\r"))
+    return LOG_PREFIX.sub(b"", line, count=1)
 
 
 def positive_timeout(value):
@@ -89,9 +98,9 @@ def boot(iso, timeout):
                 break
             lines = pending.split(b"\n")
             pending = lines.pop()
-            final_seen = any(line.removesuffix(b"\r") == MARKERS[-1]
+            final_seen = any(normalize_line(line) == MARKERS[-1]
                              for line in lines)
-            # The production kernel remains alive: this marker drives shutdown.
+            # The kernel remains alive: this marker drives shutdown.
     except OSError as error:
         reason = (f"cannot launch/read QEMU: {error}; ensure qemu-system-x86_64 "
                   "is installed and available on PATH")
@@ -119,7 +128,7 @@ def boot(iso, timeout):
     if b"kernel panic" in output.lower() or b"SELFTEST FAIL" in output:
         reason = "kernel panic or SELFTEST FAIL in serial output"
     # Ignore an unterminated last line: only newline-terminated markers count.
-    lines = [line.removesuffix(b"\r") for line in output.split(b"\n")[:-1]]
+    lines = [normalize_line(line) for line in output.split(b"\n")[:-1]]
     invalid = [f"{marker.decode()!r}: {lines.count(marker)} occurrences"
                for marker in MARKERS if lines.count(marker) != 1]
     if reason is None:
