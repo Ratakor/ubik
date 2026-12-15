@@ -464,6 +464,7 @@ pub fn run(_: ?*anyopaque) callconv(.c) void {
     @import("scheduler.zig").run();
     @import("vmm.zig").run();
     @import("descriptors/shared.zig").run();
+    @import("descriptors/reuse.zig").run();
     for (&completions) |*done| check(done.reclaimed.load(.acquire), "live worker at PASS");
     arch.disableInterrupts();
     serial.print("UBIK SELFTEST PASS\n", .{});
