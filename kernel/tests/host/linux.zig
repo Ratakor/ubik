@@ -10,6 +10,8 @@ const SignalAction = @import("../../linux/state.zig").SignalAction;
 const fd = @import("../../fd.zig");
 const io = @import("../../linux/io.zig");
 const ramfs = @import("../../linux/ramfs.zig");
+const signals = @import("../../linux/signals.zig");
+const terminal = @import("../../linux/terminal.zig");
 pub const vmm = @import("../../mm/vmm.zig");
 pub const vfs = @import("../../vfs.zig");
 pub const SpinLock = @import("lock").SpinLock;
@@ -17,6 +19,9 @@ var failing_allocator = testing.FailingAllocator.init(testing.allocator, .{});
 pub const allocator = failing_allocator.allocator();
 pub const time = struct {
     pub const realtime: ubik.timespec = .{};
+    pub fn snapshot(_: enum { monotonic, realtime }) ubik.timespec {
+        return .{};
+    }
 };
 const page = pmm.page_size;
 const base: u64 = 0x400000;
@@ -29,20 +34,69 @@ const unmaskable: u64 = (1 << 8) | (1 << 18);
 pub const arch = struct {
     var interrupts = true;
     var cr3: u64 = 0;
-    pub const Context = struct {};
+    // Match the x86-64 frame without importing IDT's exported assembly stub.
+    // Guest regressions exercise the hardware frame and actual return path.
+    pub const Context = extern struct {
+        ds: u64,
+        es: u64,
+        rax: u64,
+        rbx: u64,
+        rcx: u64,
+        rdx: u64,
+        rsi: u64,
+        rdi: u64,
+        rbp: u64,
+        r8: u64,
+        r9: u64,
+        r10: u64,
+        r11: u64,
+        r12: u64,
+        r13: u64,
+        r14: u64,
+        r15: u64,
+        vector: u64,
+        error_code: u64,
+        rip: u64,
+        cs: u64,
+        rflags: u64,
+        rsp: u64,
+        ss: u64,
+    };
     pub const idt = struct {};
-    pub const gdt = struct {};
+    pub const gdt = struct {
+        pub const user_code = 0x18;
+        pub const user_data = 0x20;
+    };
     pub const cpu = struct {
         pub const fpu_storage_alignment = 64;
+        pub const fpu_storage_size = 512;
+        var image: [512]u8 = @splat(0);
+        pub fn fpuSave(address: u64) void {
+            @memcpy(@as([*]u8, @ptrFromInt(address))[0..512], &image);
+        }
+        pub fn fpuRestore(address: u64) void {
+            @memcpy(&image, @as([*]const u8, @ptrFromInt(address))[0..512]);
+        }
     };
     pub fn interruptState() bool {
         return interrupts;
     }
-    pub fn in(comptime T: type, _: u16) T {
-        @panic("unexpected console I/O");
+    var console_enabled = false;
+    var receive: []const u8 = &.{};
+    var transmitted: [8192]u8 = undefined;
+    var transmitted_len: usize = 0;
+    pub fn in(comptime T: type, port: u16) T {
+        std.debug.assert(console_enabled and T == u8);
+        if (port == 0x3fd) return 0x60 | @as(u8, if (receive.len != 0) 1 else 0);
+        std.debug.assert(port == 0x3f8 and receive.len != 0);
+        const byte = receive[0];
+        receive = receive[1..];
+        return byte;
     }
-    pub fn out(comptime T: type, _: u16, _: T) void {
-        @panic("unexpected console I/O");
+    pub fn out(comptime T: type, port: u16, byte: T) void {
+        std.debug.assert(console_enabled and T == u8 and port == 0x3f8);
+        transmitted[transmitted_len] = byte;
+        transmitted_len += 1;
     }
     pub const apic = struct {
         pub const lapic_base = 0;
@@ -101,10 +155,16 @@ pub const sched = struct {
         return &process;
     }
     pub fn linuxSignalPending() bool {
-        return false;
+        const subject = process.linux_state.?;
+        subject.signal_lock.lock();
+        defer subject.signal_lock.unlock();
+        return subject.pending & ~(subject.signal_mask & ~signals.unmaskable) != 0;
     }
     pub fn currentJobIdentity() struct { pgid: i32, sid: i32 } {
         return .{ .pgid = 42, .sid = 42 };
+    }
+    pub fn groupInSession(_: i64, _: i64) bool {
+        return false;
     }
     pub fn signalGroup(_: i64, _: i64, _: u64) i64 {
         @panic("unexpected terminal signal");
@@ -930,4 +990,262 @@ test "Linux full descriptor table leaves pipe output and truncate target unchang
     _ = try pin.seek(0, 0);
     try expectRead(pin, "keep");
     try unlocked(&state.fds.lock);
+}
+
+fn signalBit(signal: u7) u64 {
+    return @as(u64, 1) << @intCast(signal - 1);
+}
+
+test "standard signals coalesce and ignored CHLD is discarded" {
+    var subject: State = .{};
+    try testing.expectEqual(@as(i64, 0), signals.post(&subject, 10, .{ .pid = 42 }));
+    try testing.expectEqual(@as(i64, 0), signals.post(&subject, 10, .{ .pid = 43 }));
+    try testing.expectEqual(signalBit(10), subject.pending);
+    try testing.expectEqual(@as(i32, 42), subject.pending_info[9].pid);
+    signals.postChildExit(&subject, 12, 0, 7);
+    try testing.expectEqual(signalBit(10), subject.pending);
+    subject.actions[16].handler = 0x400000;
+    signals.postChildExit(&subject, 12, 123, 7);
+    try testing.expectEqual(signalBit(10) | signalBit(17), subject.pending);
+    try testing.expectEqual(@as(i32, 1), subject.pending_info[16].code);
+    try testing.expectEqual(@as(i32, 7), subject.pending_info[16].status);
+    try testing.expectEqual(@as(i64, -95), signals.post(&subject, 32, .{}));
+    try testing.expectEqual(@as(i64, -22), signals.post(&subject, 65, .{}));
+    try testing.expectEqual(@as(i64, 0), signals.post(&subject, 0, .{}));
+    _ = signals.post(&subject, 19, .{});
+    try testing.expect(subject.pending & signalBit(19) != 0);
+    _ = signals.post(&subject, 18, .{});
+    try testing.expectEqual(@as(u64, 0), subject.pending & signalBit(19));
+    _ = signals.post(&subject, 20, .{});
+    try testing.expectEqual(@as(u64, 0), subject.pending & signalBit(18));
+}
+
+test "fork copies active FP snapshots but not pending signals; exec keeps pending" {
+    var subject: State = .{};
+    defer subject.deinit(testing.allocator);
+    const fpu = try testing.allocator.alignedAlloc(u8, .fromByteUnits(64), 512);
+    @memset(fpu, 0x5a);
+    subject.signal_frames[0] = .{ .address = 0x100000, .fpu = fpu };
+    subject.signal_depth = 1;
+    subject.signal_mask = signalBit(10);
+    subject.pending = signalBit(12);
+    subject.pending_info[11] = .{ .signo = 12, .pid = 42 };
+    subject.actions[9] = .{ .handler = 0x400000 };
+    subject.actions[11] = .{ .handler = 1 };
+    const child = try subject.forkCopy(testing.allocator);
+    defer {
+        child.deinit(testing.allocator);
+        testing.allocator.destroy(child);
+    }
+    try testing.expectEqual(@as(u64, 0), child.pending);
+    try testing.expectEqual(subject.signal_mask, child.signal_mask);
+    try testing.expectEqual(@as(usize, 1), child.signal_depth);
+    try testing.expect(child.signal_frames[0].fpu.?.ptr != fpu.ptr);
+    try testing.expectEqualSlices(u8, fpu, child.signal_frames[0].fpu.?);
+    var next: State = .{};
+    signals.execTransferLocked(&subject, &next);
+    try testing.expectEqual(subject.pending, next.pending);
+    try testing.expectEqual(@as(i32, 42), next.pending_info[11].pid);
+    try testing.expectEqual(@as(u64, 0), next.actions[9].handler);
+    try testing.expectEqual(@as(u64, 1), next.actions[11].handler);
+    try testing.expectEqual(@as(usize, 0), next.signal_depth);
+}
+
+fn signalContext() arch.Context {
+    var ctx = std.mem.zeroes(arch.Context);
+    ctx.cs = arch.gdt.user_code | 3;
+    ctx.ss = arch.gdt.user_data | 3;
+    ctx.rsp = base + page;
+    ctx.rip = base;
+    ctx.rflags = 0x202;
+    ctx.rax = 123;
+    return ctx;
+}
+
+fn armSignal() void {
+    state.actions[9] = .{ .handler = base + 64, .restorer = base + 128, .flags = signals.SA_RESTORER | signals.SA_SIGINFO };
+    _ = signals.post(&state, 10, .{ .pid = 42 });
+}
+
+test "Linux signal delivery preserves red zone registers FP state and return masks" {
+    try setup();
+    defer teardown();
+    var ctx = signalContext();
+    const original = ctx;
+    @memset(&arch.cpu.image, 0x5a);
+    state.signal_mask = signalBit(12);
+    state.return_mask = signalBit(14);
+    armSignal();
+    try testing.expectEqual(signals.Delivery.handler, signals.deliver(&ctx));
+    try testing.expectEqual(@as(u64, 8), ctx.rsp % 16);
+    try testing.expect(ctx.rsp + @sizeOf(signals.RtFrame) <= original.rsp - 128);
+    try testing.expectEqual(base + 64, ctx.rip);
+    try testing.expectEqual(@as(u64, 10), ctx.rdi);
+    const frame = try get(signals.RtFrame, ctx.rsp);
+    try testing.expectEqual(@as(i32, 42), frame.info.pid);
+    try testing.expectEqual(signalBit(14), frame.uc.mask);
+    try testing.expectEqual(original.rax, frame.uc.mcontext.rax);
+    try testing.expect(state.return_mask == null);
+    @memset(&arch.cpu.image, 0xff);
+    ctx.rsp += 8;
+    try testing.expect(signals.rt_sigreturn(&ctx));
+    try testing.expectEqual(original.rip, ctx.rip);
+    try testing.expectEqual(original.rsp, ctx.rsp);
+    try testing.expectEqual(original.rax, ctx.rax);
+    try testing.expectEqual(signalBit(14), state.signal_mask);
+    for (arch.cpu.image) |byte| try testing.expectEqual(@as(u8, 0x5a), byte);
+    try testing.expectEqual(@as(usize, 0), state.signal_depth);
+}
+
+test "Linux sigreturn rejects bad frame identity selectors canonical addresses and FP pointers" {
+    try setup();
+    defer teardown();
+    var ctx = signalContext();
+    armSignal();
+    try testing.expectEqual(signals.Delivery.handler, signals.deliver(&ctx));
+    const address = ctx.rsp;
+    const frame = try get(signals.RtFrame, address);
+    ctx.rsp += 16;
+    try testing.expect(!signals.rt_sigreturn(&ctx));
+    ctx.rsp = address + 8;
+    inline for (.{ "cs", "ss", "fs", "gs", "rip", "rsp", "fpstate" }) |field| {
+        var corrupt = frame;
+        @field(corrupt.uc.mcontext, field) = switch (field[0]) {
+            'r' => user_end,
+            'f' => 1,
+            'g' => 1,
+            else => 8,
+        };
+        try put(address, corrupt);
+        try testing.expect(!signals.rt_sigreturn(&ctx));
+        try testing.expectEqual(@as(usize, 1), state.signal_depth);
+    }
+    var privileged = frame;
+    privileged.uc.mcontext.rflags = std.math.maxInt(u64);
+    try put(address, privileged);
+    try testing.expect(signals.rt_sigreturn(&ctx));
+    try testing.expectEqual(@as(u64, 0), ctx.rflags & ((3 << 12) | (1 << 14) | (1 << 17) | (1 << 19) | (1 << 20)));
+    try testing.expectEqual(@as(u64, 0x202), ctx.rflags & 0x202);
+}
+
+fn consoleSetup() !void {
+    arch.console_enabled = true;
+    arch.receive = &.{};
+    arch.transmitted_len = 0;
+    try put(base, terminal.Termios{});
+    try result(0, terminal.ioctl(terminal.TCSETSF, base));
+}
+
+fn consoleTeardown() void {
+    arch.receive = &.{};
+    put(base, terminal.Termios{}) catch unreachable;
+    std.debug.assert(terminal.ioctl(terminal.TCSETSF, base) == 0);
+    arch.console_enabled = false;
+}
+
+test "Linux signal delivery OOM and unmapped stack leave no private snapshot" {
+    try setup();
+    defer teardown();
+    var ctx = signalContext();
+    armSignal();
+    failAfter(0);
+    try testing.expectEqual(signals.Delivery{ .fatal = 11 }, signals.deliver(&ctx));
+    allowAllocations();
+    try testing.expectEqual(@as(usize, 0), state.signal_depth);
+    try testing.expectEqual(base, ctx.rip);
+    armSignal();
+    ctx.rsp = base + 2 * page;
+    try testing.expectEqual(signals.Delivery{ .fatal = 11 }, signals.deliver(&ctx));
+    try testing.expectEqual(@as(usize, 0), state.signal_depth);
+}
+
+test "Linux pselect checks descriptor sets faults zero timeout and temporary masks" {
+    try setup();
+    defer teardown();
+    const wait = @import("../../linux/wait.zig");
+    var numbers: [2]u64 = undefined;
+    try state.fds.pipe(&numbers, io.O.NONBLOCK);
+    const reader = try state.fds.acquire(numbers[0]);
+    defer reader.release();
+    const writer = try state.fds.acquire(numbers[1]);
+    defer writer.release();
+    const interest = @as(u64, 1) << @intCast(numbers[0]);
+    try put(base, interest);
+    try put(base + 64, ubik.timespec{});
+    try result(0, wait.pselect(numbers[1] + 1, base, 0, 0, base + 64, 0));
+    try testing.expectEqual(@as(u64, 0), try get(u64, base));
+    _ = try writer.write("x");
+    try put(base, interest);
+    try result(1, wait.pselect(numbers[1] + 1, base, 0, 0, 0, 0));
+    try testing.expectEqual(interest, try get(u64, base));
+    try result(-22, wait.pselect(65, 0, 0, 0, 0, 0));
+    try result(-14, wait.pselect(1, user_end, 0, 0, 0, 0));
+    try put(base, @as(u64, 1) << 63);
+    try result(-9, wait.pselect(64, base, 0, 0, 0, 0));
+    try put(base + 64, ubik.timespec{ .nsec = 1000000000 });
+    try result(-22, wait.pselect(0, 0, 0, 0, base + 64, 0));
+    try put(base + 128, [2]u64{ base + 160, 8 });
+    try put(base + 160, @as(u64, 0));
+    state.signal_mask = signalBit(10);
+    armSignal();
+    try result(-4, wait.pselect(0, 0, 0, 0, 0, base + 128));
+    try testing.expectEqual(@as(u64, 0), state.signal_mask);
+    try testing.expectEqual(@as(?u64, signalBit(10)), state.return_mask);
+    var ctx = signalContext();
+    ctx.rax = @bitCast(@as(i64, -4));
+    try testing.expectEqual(signals.Delivery.handler, signals.deliver(&ctx));
+    ctx.rsp += 8;
+    try testing.expect(signals.rt_sigreturn(&ctx));
+    try testing.expectEqual(signalBit(10), state.signal_mask);
+    try testing.expectEqual(@as(u64, @bitCast(@as(i64, -4))), ctx.rax);
+}
+
+test "Linux serial canonical editing partial records CRLF and one-shot EOF" {
+    try setup();
+    defer teardown();
+    try consoleSetup();
+    defer consoleTeardown();
+    arch.receive = "ab\x7fc\r";
+    var bytes: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 2), try terminal.read(bytes[0..2], true));
+    try testing.expectEqualSlices(u8, "ac", bytes[0..2]);
+    try testing.expectEqual(@as(usize, 1), try terminal.read(&bytes, true));
+    try testing.expectEqual(@as(u8, '\n'), bytes[0]);
+    try testing.expectEqualSlices(u8, "ab\x08 \x08c\r\n", arch.transmitted[0..arch.transmitted_len]);
+    arch.receive = "\x04";
+    try testing.expectEqual(@as(usize, 0), try terminal.read(&bytes, true));
+    try testing.expectError(error.WouldBlock, terminal.read(&bytes, true));
+    arch.receive = "old\x15new\n";
+    try testing.expectEqual(@as(usize, 4), try terminal.read(&bytes, true));
+    try testing.expectEqualSlices(u8, "new\n", bytes[0..4]);
+}
+
+test "Linux serial raw input output translation and termios validation" {
+    try setup();
+    defer teardown();
+    try consoleSetup();
+    defer consoleTeardown();
+    var settings: terminal.Termios = .{};
+    settings.lflag = 0;
+    try put(base, settings);
+    try result(0, terminal.ioctl(terminal.TCSETS, base));
+    arch.receive = "x";
+    var bytes: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 1), try terminal.read(&bytes, true));
+    try testing.expectEqual(@as(u8, 'x'), bytes[0]);
+    try testing.expectEqual(@as(usize, 0), arch.transmitted_len);
+    try testing.expectEqual(@as(usize, 2), try terminal.write("a\n"));
+    try testing.expectEqualSlices(u8, "a\r\n", arch.transmitted[0..arch.transmitted_len]);
+    settings.cc[terminal.VMIN] = 0;
+    try put(base, settings);
+    try result(0, terminal.ioctl(terminal.TCSETS, base));
+    try testing.expectEqual(@as(usize, 0), try terminal.read(&bytes, false));
+    settings.cc[terminal.VTIME] = 1;
+    try put(base, settings);
+    try result(-95, terminal.ioctl(terminal.TCSETS, base));
+    try result(-14, terminal.ioctl(terminal.TCGETS, user_end));
+    try result(-14, terminal.ioctl(terminal.TCSETS, user_end));
+    try result(-25, terminal.ioctl(0xffff, base));
+    try result(0, terminal.ioctl(terminal.TCGETS, base));
+    try testing.expectEqual(@as(u8, 0), (try get(terminal.Termios, base)).cc[terminal.VTIME]);
 }

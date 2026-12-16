@@ -6,9 +6,10 @@
 //! including SSE/AVX, across at most eight nested handlers. uc_mcontext.fpregs
 //! is NULL; editing FP state through ucontext is NOT supported. Never XRSTOR
 //! untrusted bytes. Kernel code must remain soft-float, as in build.zig.
-//! Private snapshots require LIFO rt_sigreturn: siglongjmp/setcontext escapes
-//! are unsupported and retain slots until exec/exit (depth exhaustion is fatal).
-//! No altstack, realtime queues, syscall restart, or fabricated EINTR support.
+//! Private snapshots require LIFO rt_sigreturn. Downward-stack siglongjmp
+//! escapes are reclaimed when the next user boundary is above the abandoned
+//! frame; arbitrary context/stack switching is unsupported.
+//! No altstack, realtime queues, or automatic syscall restart.
 const std = @import("std");
 const root = @import("root");
 const memory = @import("../user_memory.zig");
@@ -336,84 +337,4 @@ pub fn rt_sigreturn(ctx: *root.arch.Context) bool {
     state.signal_mask = frame.uc.mask & ~unmaskable;
     ctx.* = next;
     return true;
-}
-
-test "standard signals coalesce and ignored CHLD is discarded" {
-    var state: State = .{};
-    const testing = std.testing;
-    try testing.expectEqual(@as(i64, 0), post(&state, 10, .{ .pid = 42 }));
-    try testing.expectEqual(@as(i64, 0), post(&state, 10, .{ .pid = 43 }));
-    try testing.expectEqual(bit(10), state.pending);
-    try testing.expectEqual(@as(i32, 42), state.pending_info[9].pid);
-    postChildExit(&state, 12, 0, 7);
-    try testing.expectEqual(bit(10), state.pending);
-    state.actions[16].handler = 0x400000;
-    postChildExit(&state, 12, 123, 7);
-    try testing.expectEqual(bit(10) | bit(17), state.pending);
-    try testing.expectEqual(@as(i32, 1), state.pending_info[16].code);
-    try testing.expectEqual(@as(i32, 7), state.pending_info[16].status);
-    try testing.expectEqual(@as(i64, -95), post(&state, 32, .{}));
-    try testing.expectEqual(@as(i64, -22), post(&state, 65, .{}));
-    try testing.expectEqual(@as(i64, 0), post(&state, 0, .{}));
-    _ = post(&state, 19, .{});
-    try testing.expect(state.pending & bit(19) != 0);
-    _ = post(&state, 18, .{});
-    try testing.expectEqual(@as(u64, 0), state.pending & bit(19));
-    _ = post(&state, 20, .{});
-    try testing.expectEqual(@as(u64, 0), state.pending & bit(18));
-}
-
-test "fork copies active FP snapshots but not pending signals; exec keeps pending" {
-    const testing = std.testing;
-    var state: State = .{};
-    defer state.deinit(testing.allocator);
-    const fpu = try testing.allocator.alignedAlloc(u8, .fromByteUnits(64), 512);
-    @memset(fpu, 0x5a);
-    state.signal_frames[0] = .{ .address = 0x100000, .fpu = fpu };
-    state.signal_depth = 1;
-    state.signal_mask = bit(10);
-    state.pending = bit(12);
-    state.pending_info[11] = .{ .signo = 12, .pid = 42 };
-    state.actions[9] = .{ .handler = 0x400000 };
-    state.actions[11] = .{ .handler = 1 };
-    const child = try state.forkCopy(testing.allocator);
-    defer {
-        child.deinit(testing.allocator);
-        testing.allocator.destroy(child);
-    }
-    try testing.expectEqual(@as(u64, 0), child.pending);
-    try testing.expectEqual(state.signal_mask, child.signal_mask);
-    try testing.expectEqual(@as(usize, 1), child.signal_depth);
-    try testing.expect(child.signal_frames[0].fpu.?.ptr != fpu.ptr);
-    try testing.expectEqualSlices(u8, fpu, child.signal_frames[0].fpu.?);
-    var next: State = .{};
-    execTransferLocked(&state, &next);
-    try testing.expectEqual(state.pending, next.pending);
-    try testing.expectEqual(@as(i32, 42), next.pending_info[11].pid);
-    try testing.expectEqual(@as(u64, 0), next.actions[9].handler);
-    try testing.expectEqual(@as(u64, 1), next.actions[11].handler);
-    try testing.expectEqual(@as(usize, 0), next.signal_depth);
-}
-
-test "Linux rt frame offsets, red zone, alignment and privilege flags" {
-    const testing = std.testing;
-    const address = frameAddress(0x100000).?;
-    try testing.expectEqual(@as(u64, 8), address % 16);
-    try testing.expect(address + @sizeOf(RtFrame) <= 0x100000 - 128);
-    try testing.expectEqual(@as(?u64, null), frameAddress(32));
-    try testing.expectEqual(@as(?u64, null), frameAddress(user_end));
-    const flags = safeFlags(std.math.maxInt(u64));
-    try testing.expectEqual(@as(u64, 0), flags & ((3 << 12) | (1 << 14) | (1 << 17) | (1 << 19) | (1 << 20)));
-    try testing.expectEqual(@as(u64, 0x202), flags & 0x202);
-    var sc: SigContext = std.mem.zeroes(SigContext);
-    sc.cs = 0x1b;
-    sc.ss = 0x23;
-    sc.rip = 0x400000;
-    sc.rsp = 0x100000;
-    try testing.expect(validContext(&sc, 0x1b, 0x23));
-    sc.cs = 8;
-    try testing.expect(!validContext(&sc, 0x1b, 0x23));
-    sc.cs = 0x1b;
-    sc.rip = user_end;
-    try testing.expect(!validContext(&sc, 0x1b, 0x23));
 }

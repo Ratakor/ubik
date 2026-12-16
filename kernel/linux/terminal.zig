@@ -1,7 +1,8 @@
-//! Single shared COM1 terminal backend; descriptor/session integration is separate.
+//! Single shared COM1 terminal backend with an explicitly attached login session.
 //! read/write take kernel slices. ioctl takes a Linux user virtual address and
 //! returns a Linux result/negative errno. Never hold a descriptor lock over read.
-//! No signal delivery, foreground-group enforcement, hangups or UART interrupts.
+//! Foreground reads and control-character signals use the attached session.
+//! No hangup propagation, background-write TOSTOP, or UART interrupts.
 //! Editing is byte-oriented (no UTF-8/tab display-width tracking). One 4096-byte
 //! record is buffered; slow readers can overflow the hardware receive FIFO.
 const std = @import("std");
@@ -262,12 +263,13 @@ pub fn poll() u16 {
     return POLLOUT | @as(u16, if (ready) POLLIN else 0);
 }
 
-/// Unsupported ioctls, including process-group/session requests, return ENOTTY.
+/// Unsupported ioctls return ENOTTY. Foreground groups must belong to the
+/// attached session; attachment itself is owned by the kernel login launcher.
 /// TCSETSW/F drain the physical transmitter outside the state lock. Concurrent
 /// writers can extend the drain; output is not transactionally ordered with a
 /// settings change. F drops software input and up to one UART FIFO of input.
 /// Flags not implemented by this minimal line discipline round-trip as metadata;
-/// in particular ISIG/IXON/IEXTEN do not deliver signals or implement flow control.
+/// in particular IXON/IEXTEN do not implement flow control or extended editing.
 pub fn ioctl(request: u64, arg: u64) i64 {
     switch (request) {
         TCGETS => {
@@ -307,7 +309,7 @@ pub fn ioctl(request: u64, arg: u64) i64 {
             lock.lock();
             window = value;
             lock.unlock();
-            // SIGWINCH awaits session/signal integration.
+            // Window-size storage only; SIGWINCH delivery is not implemented.
         },
         TIOCGPGRP, TIOCSPGRP => {
             const identity = root.sched.currentJobIdentity();
