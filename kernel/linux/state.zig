@@ -36,6 +36,7 @@ pub const State = struct {
     brk_mapped: u64 = 0,
     mmap_next: u64 = 0x20000000,
     signal_mask: u64 = 0,
+    return_mask: ?u64 = null,
     actions: [64]SignalAction = @splat(.{}),
     pending: u64 = 0,
     pending_info: [31]SignalInfo = @splat(.{}),

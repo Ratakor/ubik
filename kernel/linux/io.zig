@@ -6,6 +6,7 @@ const root = @import("root");
 const ubik = @import("ubik");
 const events = @import("../event.zig");
 const ramfs = @import("ramfs.zig");
+const terminal = @import("terminal.zig");
 const vfs = @import("../vfs.zig");
 
 pub const max_open = 64;
@@ -24,7 +25,7 @@ pub const O = struct {
     pub const LARGEFILE: u64 = 0x8000;
     pub const CLOEXEC: u64 = 0x80000;
 };
-pub const Error = vfs.LookupError || vfs.ReadError || ramfs.Error || error{
+pub const Error = vfs.LookupError || vfs.ReadError || ramfs.Error || terminal.Error || error{
     BadFileDescriptor,
     NoDescriptors,
     WouldBlock,
@@ -46,6 +47,7 @@ pub const OpenFile = struct {
     flags: u64,
     backing: union(enum) {
         console,
+        null_device,
         node: *vfs.Node,
         ram: *ramfs.File,
         pipe_read: *Pipe,
@@ -76,6 +78,14 @@ pub const OpenFile = struct {
         }
         const nonblock = self.flags & O.NONBLOCK != 0;
         switch (self.backing) {
+            .console => {
+                self.lock.unlock();
+                return terminal.read(buffer, nonblock);
+            },
+            .null_device => {
+                self.lock.unlock();
+                return 0;
+            },
             .pipe_read => |pipe_file| {
                 self.lock.unlock();
                 return pipe_file.read(buffer, nonblock);
@@ -89,7 +99,6 @@ pub const OpenFile = struct {
         defer self.lock.unlock();
         const chunk = buffer[0..@min(buffer.len, max_chunk)];
         const count = switch (self.backing) {
-            .console => return 0, // Console input is EOF until an input backend exists.
             .node => |node| try node.vtable.read(node, chunk, self.offset),
             .ram => |file| file.read(chunk, @intCast(self.offset)),
             else => unreachable,
@@ -107,6 +116,10 @@ pub const OpenFile = struct {
         }
         const nonblock = self.flags & O.NONBLOCK != 0;
         switch (self.backing) {
+            .console => {
+                self.lock.unlock();
+                return terminal.write(buffer[0..@min(buffer.len, max_chunk)]);
+            },
             .pipe_write => |pipe_file| {
                 self.lock.unlock();
                 return pipe_file.write(buffer, nonblock);
@@ -120,10 +133,7 @@ pub const OpenFile = struct {
         defer self.lock.unlock();
         const chunk = buffer[0..@min(buffer.len, max_chunk)];
         switch (self.backing) {
-            .console => {
-                @import("../serial.zig").writer.writeAll(chunk) catch return error.Unexpected;
-                return chunk.len;
-            },
+            .null_device => return chunk.len,
             .node => return error.ReadOnlyFileSystem,
             .ram => |file| {
                 const result = try file.write(chunk, @intCast(self.offset), self.flags & O.APPEND != 0);
@@ -154,11 +164,28 @@ pub const OpenFile = struct {
         return result;
     }
 
+    pub fn poll(self: *OpenFile) u16 {
+        switch (self.backing) {
+            .console => return terminal.poll(),
+            .pipe_read => |pipe_file| {
+                pipe_file.lock.lock();
+                defer pipe_file.lock.unlock();
+                return @as(u16, if (pipe_file.used != 0) 1 else 0) | @as(u16, if (pipe_file.writers == 0) 0x10 else 0);
+            },
+            .pipe_write => |pipe_file| {
+                pipe_file.lock.lock();
+                defer pipe_file.lock.unlock();
+                return @as(u16, if (pipe_file.used < PIPE_BUF) 4 else 0) | @as(u16, if (pipe_file.readers == 0) 8 else 0);
+            },
+            else => return 1 | 4,
+        }
+    }
+
     pub fn stat(self: *OpenFile) Error!ubik.Stat {
         return switch (self.backing) {
             .node => |node| node.stat,
             .ram => |file| file.stat(),
-            .console => specialStat(ubik.S.IFCHR | 0o666),
+            .console, .null_device => specialStat(ubik.S.IFCHR | 0o666),
             .pipe_read, .pipe_write => specialStat(ubik.S.IFIFO | 0o600),
         };
     }
@@ -212,7 +239,11 @@ pub const Table = struct {
         const file = try root.allocator.create(OpenFile);
         errdefer root.allocator.destroy(file);
         const status = flags & (3 | O.APPEND | O.NONBLOCK | O.LARGEFILE);
-        if (ramfs.contains(path)) {
+        if (std.mem.eql(u8, path, "/dev/tty") or std.mem.eql(u8, path, "/dev/console")) {
+            file.* = .{ .flags = status, .backing = .console };
+        } else if (std.mem.eql(u8, path, "/dev/null")) {
+            file.* = .{ .flags = status, .backing = .null_device };
+        } else if (ramfs.contains(path)) {
             const ram = try ramfs.open(path, flags & O.CREAT != 0, flags & O.EXCL != 0, mode);
             file.* = .{ .flags = status, .backing = .{ .ram = ram } };
         } else {
@@ -233,7 +264,7 @@ pub const Table = struct {
         self.slots[fd] = .{ .file = file, .cloexec = flags & O.CLOEXEC != 0 };
         // Truncate before publishing the descriptor to another table operation.
         // RAM data allocation is not needed for truncate.
-        if (flags & O.TRUNC != 0) file.backing.ram.truncate();
+        if (flags & O.TRUNC != 0 and file.backing == .ram) file.backing.ram.truncate();
         self.lock.unlock();
         return @intCast(fd);
     }
@@ -424,7 +455,7 @@ const Pipe = struct {
                 self.lock.unlock();
                 return error.WouldBlock;
             }
-            self.waitLocked(&self.read_waiters);
+            try self.waitLocked(&self.read_waiters);
         }
     }
 
@@ -451,7 +482,7 @@ const Pipe = struct {
                 self.lock.unlock();
                 return error.WouldBlock;
             }
-            self.waitLocked(&self.write_waiters);
+            try self.waitLocked(&self.write_waiters);
         }
     }
 
@@ -463,12 +494,12 @@ const Pipe = struct {
     /// Enter with the pipe locked, return unlocked. Each operation owns its
     /// event until awaitEvents has finished cleanup and it has unlinked itself.
     /// Registration and condition checks use the same lock as notifications.
-    fn waitLocked(self: *Pipe, list: *?*Waiter) void {
+    fn waitLocked(self: *Pipe, list: *?*Waiter) Error!void {
         var waiter: Waiter = .{ .next = list.* };
         list.* = &waiter;
         self.lock.unlock();
-        var wait_set = [_]*events.Event{&waiter.event};
-        _ = events.awaitEvents(&wait_set, true);
+        var wait_set = [_]*events.Event{ &waiter.event, &root.sched.currentProcess().event };
+        if (!root.sched.linuxSignalPending()) _ = events.awaitEvents(&wait_set, true);
         self.lock.lock();
         var link = list;
         while (link.*) |entry| {
@@ -480,6 +511,7 @@ const Pipe = struct {
         }
         std.debug.assert(waiter.event.waiter_count == 0);
         self.lock.unlock();
+        if (root.sched.linuxSignalPending()) return error.Interrupted;
     }
 };
 
@@ -501,6 +533,7 @@ pub fn release(file: *OpenFile) void {
 
 pub fn statPath(path: []const u8) Error!ubik.Stat {
     try validatePath(path);
+    if (std.mem.eql(u8, path, "/dev/tty") or std.mem.eql(u8, path, "/dev/console") or std.mem.eql(u8, path, "/dev/null")) return specialStat(ubik.S.IFCHR | 0o666);
     if (ramfs.contains(path)) return ramfs.statPath(path);
     return (try vfs.lookup(path)).stat;
 }

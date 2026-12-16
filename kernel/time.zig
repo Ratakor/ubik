@@ -66,6 +66,14 @@ pub const Timer = struct {
 pub var monotonic: timespec = .{};
 pub var realtime: timespec = .{};
 
+var clock_lock: SpinLock = .{};
+
+pub fn snapshot(clock: enum { monotonic, realtime }) timespec {
+    clock_lock.lock();
+    defer clock_lock.unlock();
+    return if (clock == .monotonic) monotonic else realtime;
+}
+
 var timers_lock: SpinLock = .{};
 var armed_timers: std.ArrayListUnmanaged(*Timer) = .empty;
 
@@ -85,8 +93,10 @@ fn timerHandler(ctx: *arch.Context) callconv(.{ .x86_64_sysv = .{} }) void {
     defer apic.eoi();
 
     const interval: timespec = .{ .nsec = std.time.ns_per_s / pit.timer_freq };
+    clock_lock.lock();
     monotonic.add(interval);
     realtime.add(interval);
+    clock_lock.unlock();
 
     if (timers_lock.tryLock()) {
         for (armed_timers.items) |timer| {

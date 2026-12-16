@@ -54,9 +54,14 @@ fn stressNmi(process: *root.sched.Process) void {
 }
 
 fn execute(path: []const u8, argv: []const []const u8) void {
+    executeWithTerminal(path, argv, false);
+}
+
+fn executeWithTerminal(path: []const u8, argv: []const []const u8, interactive: bool) void {
     root.serial.print("UBIK LINUX loading {s}\n", .{path});
-    const process = userspace.createLinuxFromFile(root.vfs.root_node, path, argv, &.{ "PATH=/bin", "HOME=/", "PWD=/", "TERM=dumb", "LC_ALL=C" }) catch |err|
+    const process = userspace.createLinuxFromFile(root.vfs.root_node, path, argv, &.{ "PATH=/bin", "HOME=/", "PWD=/", "TERM=dumb", "LC_ALL=C", "PS1=UBIK_PROMPT> ", "PS2=UBIK_MORE> " }) catch |err|
         std.debug.panic("Cannot load Linux program {s}: {}", .{ path, err });
+    if (interactive) @import("../linux/terminal.zig").attach(process.sid, process.pgid) catch fail("Linux terminal attach");
     const thread = process.threads.items[0];
     thread.self_test_cpu = nmi_target;
     var done: root.sched.TestCompletion = .{};
@@ -69,7 +74,7 @@ fn execute(path: []const u8, argv: []const []const u8) void {
     if (!process.fds.isEmpty() or done.stack_pages != 2 * root.sched.Thread.stack_pages)
         fail("Linux process resource retirement");
     process.deinit() catch fail("Linux process reap");
-    root.serial.print("UBIK LINUX reaped {s}\n", .{path});
+    root.serial.print("UBIK LINUX reaped {s}\n", .{if (interactive) "interactive bash" else path});
 }
 
 pub fn run(_: ?*anyopaque) callconv(.c) void {
@@ -113,6 +118,7 @@ pub fn run(_: ?*anyopaque) callconv(.c) void {
         \\fi
         \\echo UBIK BASH redirection PASS || exit 37
     });
+    executeWithTerminal("/bin/bash", &.{ "bash", "--noprofile", "--norc", "-i" }, true);
     root.arch.disableInterrupts();
     root.serial.print("UBIK LINUX PASS\n", .{});
     root.arch.out(u32, 0xf4, 0x10);

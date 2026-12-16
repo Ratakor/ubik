@@ -58,11 +58,48 @@ inline fn transmitterIsEmpty(port: Port) bool {
     return arch.in(u8, @backingInt(port) + 5) & 0b01000000 != 0;
 }
 
+var output_lock: SpinLock = .{};
+var input_lock: SpinLock = .{};
+
 inline fn transmitData(port: Port, value: u8) void {
-    while (!transmitterIsEmpty(port)) {
+    while (true) {
+        output_lock.lock();
+        if (transmitterIsEmpty(port)) {
+            arch.out(u8, @backingInt(port), value);
+            output_lock.unlock();
+            return;
+        }
+        output_lock.unlock();
         std.atomic.spinLoopHint();
     }
-    arch.out(u8, @backingInt(port), value);
+}
+
+/// Wait for bytes already handed to COM1 to leave the transmitter. Concurrent
+/// writers may extend the drain; callers must serialize writes if required.
+pub fn flushOutput() void {
+    while (true) {
+        output_lock.lock();
+        const empty = transmitterIsEmpty(.com1);
+        output_lock.unlock();
+        if (empty) return;
+        std.atomic.spinLoopHint();
+    }
+}
+
+/// One nonblocking COM1 receive attempt. No input port access until called.
+/// Serializes the status/data pair against other readers, not UART arrival.
+pub fn tryRead() ?u8 {
+    input_lock.lock();
+    defer input_lock.unlock();
+    if (arch.in(u8, @backingInt(Port.com1) + 5) & 1 == 0) return null;
+    return arch.in(u8, @backingInt(Port.com1));
+}
+
+/// Unbuffered data output, sharing byte serialization with the log writer.
+/// No shared std.Io.Writer state and no lock held while waiting for the UART.
+pub fn write(buffer: []const u8) usize {
+    for (buffer) |byte| transmitData(.com1, byte);
+    return buffer.len;
 }
 
 fn drain(_: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {

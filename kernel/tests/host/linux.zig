@@ -92,12 +92,25 @@ pub const sched = struct {
         group: u32 = 1002,
         fds_lock: SpinLock = .{},
         fds: fd.Table = .{},
+        event: @import("../../event.zig").Event = .{},
     };
     const Thread = struct { process: *Process };
     var process: Process = undefined;
     var thread: Thread = .{ .process = &process };
     pub fn currentProcess() *Process {
         return &process;
+    }
+    pub fn linuxSignalPending() bool {
+        return false;
+    }
+    pub fn currentJobIdentity() struct { pgid: i32, sid: i32 } {
+        return .{ .pgid = 42, .sid = 42 };
+    }
+    pub fn signalGroup(_: i64, _: i64, _: u64) i64 {
+        @panic("unexpected terminal signal");
+    }
+    pub fn yield() void {
+        @panic("unexpected blocking console read");
     }
     pub fn currentThread() *Thread {
         return &thread;

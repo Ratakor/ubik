@@ -4,6 +4,67 @@ import argparse
 from pathlib import Path
 import subprocess
 import sys
+import os
+import selectors
+import time
+
+
+def run_guest(command):
+    # Wait for each prompt/readiness marker before sending input: boot and
+    # TCSETSF may discard input, and the emulated UART has only a small FIFO.
+    script = [
+        (b"UBIK_PROMPT> ", b"echo UBIK BASH interactive PASS\n"),
+        (b"UBIK_PROMPT> ", b"printf 'serial pipe\\n' | cat > /tmp/serial-pipe; actual=$(cat /tmp/serial-pipe); [[ $actual == 'serial pipe' ]] && echo UBIK BASH serial pipeline PASS\n"),
+        (b"UBIK_PROMPT> ", b"linux-regress --spin interrupt\n"),
+        (b"UBIK LINUX foreground interrupt READY\r\n", b"\x03"),
+        (b"UBIK_PROMPT> ", b"[[ $? == 130 ]] && echo UBIK BASH interrupt PASS\n"),
+        (b"UBIK_PROMPT> ", b"linux-regress --spin stop\n"),
+        (b"UBIK LINUX foreground stop READY\r\n", b"\x1a"),
+        (b"UBIK_PROMPT> ", b"[[ $(jobs -s) == *Stopped* ]] && echo UBIK BASH stop PASS\n"),
+        (b"UBIK_PROMPT> ", b"pid=$(jobs -p %1); bg %1; kill -TERM $pid; wait $pid; [[ $? == 143 ]] && echo UBIK BASH resume PASS\n"),
+        (b"UBIK_PROMPT> ", b"exit 0\n"),
+    ]
+    output = bytearray()
+    position = step = 0
+    deadline = time.monotonic() + 90
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as guest:
+        with selectors.DefaultSelector() as selector:
+            selector.register(guest.stdout, selectors.EVENT_READ)
+            while time.monotonic() < deadline:
+                for key, _ in selector.select(timeout=0.1):
+                    chunk = os.read(key.fileobj.fileno(), 65536)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    output.extend(chunk)
+                if step < len(script):
+                    marker, payload = script[step]
+                    found = output.find(marker, position)
+                    if found >= 0:
+                        position = found + len(marker)
+                        # Pace bytes below UART FIFO capacity while the guest
+                        # polls; one host write can otherwise overrun COM1.
+                        try:
+                            for byte in payload:
+                                guest.stdin.write(bytes([byte]))
+                                guest.stdin.flush()
+                                time.sleep(0.002)
+                        except BrokenPipeError:
+                            try:
+                                guest.stdin.close()
+                            except BrokenPipeError:
+                                pass
+                            guest.stdin = None
+                            step = len(script)
+                        else:
+                            step += 1
+                if guest.poll() is not None and not selector.get_map():
+                    return bytes(output), guest.returncode
+            guest.kill()
+            guest.wait()
+            output.extend(guest.stdout.read())
+            return bytes(output), None
 
 
 def main():
@@ -21,12 +82,7 @@ def main():
                    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
                    "-boot", "d", "-cdrom", str(iso)]
         print(f"test-linux: {cpus}cpu", flush=True)
-        try:
-            result = subprocess.run(command, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, timeout=60, check=False)
-            output, status = result.stdout, result.returncode
-        except subprocess.TimeoutExpired as error:
-            output, status = error.stdout or b"", None
+        output, status = run_guest(command)
         log = logs / f"{cpus}cpu.log"
         log.write_bytes(output)
         text = output.decode("utf-8", errors="replace")
@@ -37,7 +93,10 @@ def main():
                                         "UBIK LINUX jobs PASS", "UBIK LINUX reaped /bin/linux-regress", "UBIK BASH hello",
                     "UBIK BASH external PASS", "UBIK BASH pipeline",
                     "UBIK BASH pipeline PASS", "UBIK BASH redirection PASS",
-                    "UBIK LINUX reaped /bin/bash", "UBIK LINUX PASS"]
+                    "UBIK LINUX reaped /bin/bash", "UBIK BASH interactive PASS",
+                                        "UBIK BASH serial pipeline PASS", "UBIK BASH interrupt PASS",
+                                        "UBIK BASH stop PASS", "UBIK BASH resume PASS",
+                                        "UBIK LINUX reaped interactive bash", "UBIK LINUX PASS"]
         valid = (status == 33 and all(lines.count(marker) == 1 for marker in required)
                  and "Kernel panic:" not in text and "UBIK SELFTEST FAIL" not in text)
         if valid:

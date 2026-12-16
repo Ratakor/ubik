@@ -82,7 +82,7 @@ pub export fn linuxSyscallDispatch(ctx: *root.arch.Context) callconv(.{ .x86_64_
         12 => memory.brk(ctx.rdi),
         13 => environment.sigaction(ctx.rdi, ctx.rsi, ctx.rdx, ctx.r10),
         14 => environment.sigprocmask(ctx.rdi, ctx.rsi, ctx.rdx, ctx.r10),
-        16 => files.ioctl(ctx.rdi),
+        16 => files.ioctl(ctx.rdi, ctx.rsi, ctx.rdx),
         20 => files.writev(ctx.rdi, ctx.rsi, ctx.rdx),
         21 => files.access(ctx.rdi, ctx.rsi),
         22 => files.pipe(ctx.rdi, 0),
@@ -103,6 +103,16 @@ pub export fn linuxSyscallDispatch(ctx: *root.arch.Context) callconv(.{ .x86_64_
         63 => environment.uname(ctx.rdi),
         72 => files.fcntl(ctx.rdi, ctx.rsi, ctx.rdx),
         79 => environment.getcwd(ctx.rdi, ctx.rsi),
+        96 => blk: {
+            const now = root.time.snapshot(.realtime);
+            const tv = [2]i64{ now.sec, @divTrunc(now.nsec, 1000) };
+            if (ctx.rdi != 0) user.write(ctx.rdi, std.mem.asBytes(&tv)) catch break :blk -14;
+            if (ctx.rsi != 0) {
+                const zone = [2]i32{ 0, 0 };
+                user.write(ctx.rsi, std.mem.asBytes(&zone)) catch break :blk -14;
+            }
+            break :blk 0;
+        },
         95 => blk: {
             const previous = process.umask;
             process.umask = @truncate(ctx.rdi & 0o777);
@@ -130,6 +140,21 @@ pub export fn linuxSyscallDispatch(ctx: *root.arch.Context) callconv(.{ .x86_64_
             user.write(ctx.rdx, mask[0..bytes]) catch break :blk -14;
             break :blk @intCast(bytes);
         },
+        228 => blk: {
+            const now = switch (ctx.rdi) {
+                0 => root.time.snapshot(.realtime),
+                1 => root.time.snapshot(.monotonic),
+                else => break :blk -22,
+            };
+            user.write(ctx.rsi, std.mem.asBytes(&now)) catch break :blk -14;
+            break :blk 0;
+        },
+        269, 439 => if (@as(i64, @bitCast(ctx.rdi)) == -100 and
+            (if (number == 439) ctx.r10 & ~@as(u64, 0x300) == 0 else ctx.r10 == 0))
+            files.access(ctx.rsi, ctx.rdx)
+        else
+            -95,
+        270 => @import("linux/wait.zig").pselect(ctx.rdi, ctx.rsi, ctx.rdx, ctx.r10, ctx.r8, ctx.r9),
         218 => blk: {
             state.clear_child_tid = ctx.rdi;
             break :blk process.id;

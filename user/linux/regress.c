@@ -28,7 +28,12 @@ static int wait_for(pid_t child, int *status, int options) {
     do { result = waitpid(child, status, options); } while (result < 0 && errno == EINTR);
     return result;
 }
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--spin") == 0) {
+        printf("UBIK LINUX foreground %s READY\n", argv[2]);
+        fflush(stdout);
+        for (;;) __asm__ volatile("pause");
+    }
     struct sigaction action = { .sa_sigaction = handler, .sa_flags = SA_SIGINFO };
     CHECK(sigemptyset(&action.sa_mask) == 0);
     CHECK(sigaction(SIGUSR1, &action, NULL) == 0);

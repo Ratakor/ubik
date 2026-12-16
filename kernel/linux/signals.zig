@@ -229,7 +229,11 @@ pub fn deliver(ctx: *root.arch.Context) Delivery {
     }
     while (true) {
         const ready = state.pending & ~(state.signal_mask & ~unmaskable);
-        if (ready == 0) return .none;
+        if (ready == 0) {
+            if (state.return_mask) |mask| state.signal_mask = mask;
+            state.return_mask = null;
+            return .none;
+        }
         const sig: u7 = @as(u7, @intCast(@ctz(ready))) + 1;
         state.pending &= ~bit(sig);
         const action = state.actions[sig - 1];
@@ -247,8 +251,9 @@ pub fn deliver(ctx: *root.arch.Context) Delivery {
         var frame: RtFrame = std.mem.zeroes(RtFrame);
         frame.restorer = action.restorer;
         frame.uc.stack.flags = 2; // SS_DISABLE; no alternate stack support.
-        frame.uc.mcontext = saveContext(ctx, state.signal_mask);
-        frame.uc.mask = state.signal_mask;
+        const restore_mask = state.return_mask orelse state.signal_mask;
+        frame.uc.mcontext = saveContext(ctx, restore_mask);
+        frame.uc.mask = restore_mask;
         frame.info = state.pending_info[sig - 1];
         // Bound kernel allocation even if future CPUs report a larger image.
         const size = root.arch.cpu.fpu_storage_size;
@@ -260,6 +265,7 @@ pub fn deliver(ctx: *root.arch.Context) Delivery {
             root.allocator.free(fpu);
             return .{ .fatal = 11 };
         };
+        state.return_mask = null;
         state.signal_frames[state.signal_depth] = .{ .address = address, .fpu = fpu };
         state.signal_depth += 1;
         if (action.flags & SA_RESETHAND != 0) state.actions[sig - 1] = .{};

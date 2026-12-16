@@ -9,6 +9,7 @@ const environment = @import("environment.zig");
 pub fn errno(err: anyerror) i64 {
     return -@as(i64, switch (err) {
         error.FileNotFound => 2,
+        error.Interrupted => 4,
         error.BadFileDescriptor => 9,
         error.WouldBlock => 11,
         error.OutOfMemory => 12,
@@ -143,10 +144,11 @@ pub fn pipe(address: u64, flags: u64) i64 {
     return 0;
 }
 
-pub fn ioctl(fd: u64) i64 {
+pub fn ioctl(fd: u64, request: u64, arg: u64) i64 {
     const file = table().acquire(fd) catch |err| return errno(err);
-    file.release();
-    return -25; // No termios/controlling terminal yet.
+    defer file.release();
+    if (file.backing != .console) return -25;
+    return @import("terminal.zig").ioctl(request, arg);
 }
 
 pub fn access(address: u64, mode: u64) i64 {
