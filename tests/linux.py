@@ -34,6 +34,8 @@ def main():
         required = [f"UBIK LINUX START cpus={cpus}", "UBIK LINUX entry PASS", "UBIK LINUX NMI PASS",
                     "UBIK LINUX reaped /bin/linux-probe", "UBIK LINUX musl hello",
                     "UBIK LINUX reaped /bin/linux-hello", "UBIK BASH hello",
+                    "UBIK BASH external PASS", "UBIK BASH pipeline",
+                    "UBIK BASH pipeline PASS", "UBIK BASH redirection PASS",
                     "UBIK LINUX reaped /bin/bash", "UBIK LINUX PASS"]
         valid = (status == 33 and all(lines.count(marker) == 1 for marker in required)
                  and "Kernel panic:" not in text and "UBIK SELFTEST FAIL" not in text)

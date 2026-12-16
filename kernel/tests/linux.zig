@@ -79,7 +79,39 @@ pub fn run(_: ?*anyopaque) callconv(.c) void {
     root.arch.idt.registerHandler(2, nmiHandler);
     execute("/bin/linux-probe", &.{"linux-probe"});
     execute("/bin/linux-hello", &.{"linux-hello"});
-    execute("/bin/bash", &.{ "bash", "--noprofile", "--norc", "-c", "echo UBIK BASH hello" });
+    execute("/bin/bash", &.{
+        "bash", "--noprofile", "--norc", "-c",
+        \\echo UBIK BASH hello || exit 10
+        \\printf 'external command\n' > /tmp/linux-cat-input || exit 11
+        \\/bin/cat /tmp/linux-cat-input > /tmp/linux-cat-output || exit 12
+        \\actual=$(cat /tmp/linux-cat-output && printf '.') || exit 13
+        \\[[ "$actual" == $'external command\n.' ]] || exit 14
+        \\echo UBIK BASH external PASS || exit 15
+        \\printf 'UBIK BASH pipeline\n' | cat | /bin/cat
+        \\statuses=("${PIPESTATUS[@]}")
+        \\[[ "${#statuses[@]}" == 3 && "${statuses[0]}" == 0 && "${statuses[1]}" == 0 && "${statuses[2]}" == 0 ]] || exit 20
+        \\set -o pipefail || exit 21
+        \\if cat /tmp/linux-cat-missing 2> /tmp/linux-cat-pipeline-error | cat > /tmp/linux-cat-pipeline-output; then
+        \\    exit 22
+        \\else
+        \\    statuses=("${PIPESTATUS[@]}" "$?")
+        \\    [[ "${#statuses[@]}" == 3 && "${statuses[0]}" == 1 && "${statuses[1]}" == 0 && "${statuses[2]}" == 1 ]] || exit 23
+        \\fi
+        \\echo UBIK BASH pipeline PASS || exit 24
+        \\printf 'stale trailing data\n' > /tmp/linux-cat-output || exit 30
+        \\printf 'first\n' | cat > /tmp/linux-cat-output
+        \\statuses=("${PIPESTATUS[@]}")
+        \\[[ "${#statuses[@]}" == 2 && "${statuses[0]}" == 0 && "${statuses[1]}" == 0 ]] || exit 31
+        \\printf 'second\n' >> /tmp/linux-cat-output || exit 32
+        \\actual=$(cat - < /tmp/linux-cat-output && printf '.') || exit 33
+        \\[[ "$actual" == $'first\nsecond\n.' ]] || exit 34
+        \\if cat /tmp/linux-cat-missing > /tmp/linux-cat-error-output 2> /tmp/linux-cat-error; then
+        \\    exit 35
+        \\else
+        \\    [[ "$?" == 1 ]] || exit 36
+        \\fi
+        \\echo UBIK BASH redirection PASS || exit 37
+    });
     root.arch.disableInterrupts();
     root.serial.print("UBIK LINUX PASS\n", .{});
     root.arch.out(u32, 0xf4, 0x10);
