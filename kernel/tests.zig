@@ -9,6 +9,8 @@ pub const harness = switch (@import("test_options").suite) {
     .initramfs => @import("tests/host/initramfs.zig"),
     .thread => @import("tests/host/thread.zig"),
     .fd => @import("tests/host/fd.zig"),
+    .user_memory => @import("tests/host/user_memory.zig"),
+    .linux_stack => @import("tests/host/linux_stack.zig"),
 };
 
 comptime {

@@ -22,29 +22,44 @@ pub const BuildError = error{
 /// its exclusive end may equal user_end. Aux values are copied unchanged,
 /// including a zero PHDR. Returns a 16-byte-aligned virtual entry RSP.
 pub fn build(storage: []u8, base: u64, argv: []const []const u8, environ: []const []const u8, aux: AuxVal) BuildError!u64 {
+    return buildValidated(false, storage, base, argv, environ, aux, @splat(0));
+}
+
+/// Linux entry stack with caller-supplied AT_RANDOM bytes and zero credentials.
+/// The same range, input lifetime, and failure-atomicity contract as build applies.
+/// AT_EXECFN aliases the copied argv[0], or is zero when argv is empty.
+/// This builder does not generate randomness; the caller must supply it.
+pub fn buildLinux(storage: []u8, base: u64, argv: []const []const u8, environ: []const []const u8, aux: AuxVal, random: [16]u8) BuildError!u64 {
+    return buildValidated(true, storage, base, argv, environ, aux, random);
+}
+
+fn buildValidated(comptime linux: bool, storage: []u8, base: u64, argv: []const []const u8, environ: []const []const u8, aux: AuxVal, random: [16]u8) BuildError!u64 {
     if (base < 4096 or base >= user_end) return error.InvalidRange;
     const end = std.math.add(u64, base, storage.len) catch return error.InvalidRange;
     if (end > user_end) return error.InvalidRange;
     if (argv.len > max_strings or environ.len > max_strings - argv.len) return error.TooManyStrings;
     const count = argv.len + environ.len;
-    const table_bytes = (table_fixed_words + count) * @sizeOf(u64);
-    if (table_bytes > storage.len) return error.StackOverflow;
+    const table_bytes = (table_fixed_words + (if (linux) @as(usize, 8 * 2) else 0) + count) * @sizeOf(u64);
+    const random_bytes: usize = if (linux) 16 else 0;
+    const reserved_bytes = table_bytes + random_bytes;
+    if (reserved_bytes > storage.len) return error.StackOverflow;
 
     var string_bytes: usize = 0;
     for ([_][]const []const u8{ argv, environ }) |strings| {
         for (strings) |string| {
             const bytes = std.math.add(usize, string.len, 1) catch return error.StackOverflow;
-            if (bytes > storage.len - table_bytes - string_bytes) return error.StackOverflow;
+            if (bytes > storage.len - reserved_bytes - string_bytes) return error.StackOverflow;
             if (std.mem.indexOfScalar(u8, string, 0) != null) return error.EmbeddedNul;
             string_bytes += bytes;
         }
     }
-    const rsp = (end - string_bytes - table_bytes) & ~@as(u64, 15);
+    const rsp = (end - string_bytes - reserved_bytes) & ~@as(u64, 15);
     if (rsp < base) return error.StackOverflow;
 
     var pointers: [max_strings]u64 = undefined;
     var index: usize = 0;
-    var top = storage.len;
+    var top = storage.len - random_bytes;
+    if (linux) @memcpy(storage[top..][0..16], &random);
     for ([_][]const []const u8{ argv, environ }) |strings| {
         for (strings) |string| {
             top -= string.len + 1;
@@ -66,11 +81,27 @@ pub fn build(storage: []u8, base: u64, argv: []const []const u8, environ: []cons
         .{ 5, aux.phnum },
         .{ 6, 4096 },
         .{ 9, aux.entry },
-        .{ 0, 0 },
     }) |pair| {
         put(storage, &cursor, pair[0]);
         put(storage, &cursor, pair[1]);
     }
+    if (linux) {
+        for ([_][2]u64{
+            .{ 11, 0 }, // AT_UID
+            .{ 12, 0 }, // AT_EUID
+            .{ 13, 0 }, // AT_GID
+            .{ 14, 0 }, // AT_EGID
+            .{ 17, 100 }, // AT_CLKTCK
+            .{ 23, 0 }, // AT_SECURE
+            .{ 25, end - 16 }, // AT_RANDOM
+            .{ 31, if (argv.len == 0) 0 else pointers[0] }, // AT_EXECFN
+        }) |pair| {
+            put(storage, &cursor, pair[0]);
+            put(storage, &cursor, pair[1]);
+        }
+    }
+    put(storage, &cursor, 0);
+    put(storage, &cursor, 0);
     // Alignment padding is not part of any string or table entry.
     @memset(storage[cursor..top], 0);
     return rsp;
