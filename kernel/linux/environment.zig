@@ -1,15 +1,16 @@
-//! Allocation-free Linux environment queries and signal storage, not delivery.
+//! Allocation-free Linux environment queries and signal disposition/mask ABI.
 //! Lock order: signal_lock -> user-memory address-space lock. VFS nodes are pinned.
 const std = @import("std");
 const root = @import("root");
 const ubik = @import("ubik");
 const memory = @import("../user_memory.zig");
 const SignalAction = @import("state.zig").SignalAction;
+pub const signals = @import("signals.zig");
 const io = @import("io.zig");
 
 const path_max = 4096; // Includes the terminating NUL.
-const unmaskable: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
-const supported_action_flags: u64 = 0x04000000 | 0x10000000 | 1 | 2 | 0x40000000 | 0x80000000 | 4;
+const unmaskable = signals.unmaskable;
+const supported_action_flags = signals.supported_action_flags;
 
 const LinuxStat = extern struct {
     dev: u64 = 0,
@@ -197,7 +198,9 @@ pub fn prlimit(pid: u64, resource: u64, newptr: u64, oldptr: u64) i64 {
     return 0;
 }
 
-/// Store-only startup ABI: no pending signals, handlers, or restorer execution.
+/// Linux kernel sigaction layout, with an explicit userspace restorer required
+/// for delivery of caught signals (checked at delivery, like bad handler
+/// addresses). Unsupported altstack/auto-reap flags fail with EINVAL.
 pub fn sigaction(signal: u64, newptr: u64, oldptr: u64, size: u64) i64 {
     if (size != 8 or signal == 0 or signal > 64) return -22;
     if (newptr != 0 and (signal == 9 or signal == 19)) return -22;
@@ -219,7 +222,12 @@ pub fn sigaction(signal: u64, newptr: u64, oldptr: u64, size: u64) i64 {
         memory.write(oldptr, std.mem.asBytes(&previous)) catch |err| return errno(err);
     }
     // Copyout precedes commit, including when input and output overlap.
-    if (newptr != 0) state.actions[@intCast(signal - 1)] = next;
+    if (newptr != 0) {
+        state.actions[@intCast(signal - 1)] = next;
+        if (next.handler == 1 or (next.handler == 0 and signals.defaultIgnored(@intCast(signal)))) {
+            state.pending &= ~(@as(u64, 1) << @intCast(signal - 1));
+        }
+    }
     return 0;
 }
 

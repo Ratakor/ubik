@@ -7,6 +7,7 @@ const memory = @import("linux/memory.zig");
 const environment = @import("linux/environment.zig");
 const files = @import("linux/files.zig");
 const process_ops = @import("linux/process.zig");
+const signals = @import("linux/signals.zig");
 
 fn archPrctl(code: u64, address: u64) i64 {
     switch (code) {
@@ -34,6 +35,22 @@ fn exit(status: u64) noreturn {
     root.sched.exit(@bitCast(@as(u32, @truncate(status))));
 }
 
+/// Called only on the current thread's own kernel stack with its CR3/FPU live.
+pub fn deliverSignals(ctx: *root.arch.Context) void {
+    while (true) {
+        const epoch = root.sched.linuxContinueEpoch();
+        switch (signals.deliver(ctx)) {
+            .none, .handler => return,
+            .continued => continue,
+            .fatal => |signal| {
+                root.sched.currentProcess().exit_signal = signal;
+                exit(128 + @as(u64, signal));
+            },
+            .stop => |signal| root.sched.stopLinux(signal, epoch),
+        }
+    }
+}
+
 pub export fn linuxSyscallDispatch(ctx: *root.arch.Context) callconv(.{ .x86_64_sysv = .{} }) void {
     if (ctx.cs & 3 != 3 or root.sched.currentProcess().linux_state == null) {
         ctx.rax = @bitCast(@as(i64, -38));
@@ -44,6 +61,14 @@ pub export fn linuxSyscallDispatch(ctx: *root.arch.Context) callconv(.{ .x86_64_
     const process = root.sched.currentProcess();
     const state = process.linux_state.?;
     const number = ctx.rax;
+    if (number == 15) {
+        if (!signals.rt_sigreturn(ctx)) {
+            process.exit_signal = 11;
+            exit(139);
+        }
+        deliverSignals(ctx);
+        return;
+    }
     const value: i64 = switch (number) {
         0 => files.read(ctx.rdi, ctx.rsi, ctx.rdx),
         1 => files.write(ctx.rdi, ctx.rsi, ctx.rdx),
@@ -74,6 +99,7 @@ pub export fn linuxSyscallDispatch(ctx: *root.arch.Context) callconv(.{ .x86_64_
         59 => process_ops.execve(ctx, ctx.rdi, ctx.rsi, ctx.rdx),
         60, 231 => exit(ctx.rdi),
         61 => process_ops.wait4(ctx.rdi, ctx.rsi, ctx.rdx, ctx.r10),
+        62 => root.sched.linuxKill(@bitCast(ctx.rdi), ctx.rsi),
         63 => environment.uname(ctx.rdi),
         72 => files.fcntl(ctx.rdi, ctx.rsi, ctx.rdx),
         79 => environment.getcwd(ctx.rdi, ctx.rsi),
@@ -85,11 +111,15 @@ pub export fn linuxSyscallDispatch(ctx: *root.arch.Context) callconv(.{ .x86_64_
         97 => environment.prlimit(0, ctx.rdi, 0, ctx.rsi),
         102, 107 => process.user,
         104, 108 => process.group,
+        109 => root.sched.linuxSetpgid(@bitCast(ctx.rdi), @bitCast(ctx.rsi)),
         110 => root.sched.currentParentId(),
-        111 => process.id,
+        111 => root.sched.linuxGetpgid(0, false),
+        112 => root.sched.linuxSetsid(),
+        124 => root.sched.linuxGetsid(@bitCast(ctx.rdi)),
         118 => environment.getresuid(ctx.rdi, ctx.rsi, ctx.rdx),
         120 => environment.getresgid(ctx.rdi, ctx.rsi, ctx.rdx),
-        121 => if (ctx.rdi == 0 or ctx.rdi == @as(u64, @intCast(process.id))) process.id else -3,
+        121 => root.sched.linuxGetpgid(@bitCast(ctx.rdi), false),
+        127 => signals.sigpending(ctx.rdi, ctx.rsi),
         158 => archPrctl(ctx.rdi, ctx.rsi),
         204 => blk: {
             if (ctx.rdi != 0 and ctx.rdi != @as(u64, @intCast(process.id))) break :blk -3;
@@ -115,4 +145,5 @@ pub export fn linuxSyscallDispatch(ctx: *root.arch.Context) callconv(.{ .x86_64_
         },
     };
     ctx.rax = @bitCast(value);
+    deliverSignals(ctx);
 }

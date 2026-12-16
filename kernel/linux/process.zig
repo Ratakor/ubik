@@ -99,32 +99,18 @@ pub fn execve(ctx: *root.arch.Context, address: u64, argv: u64, environ: u64) i6
 
 pub fn wait4(pid_bits: u64, status: u64, options: u64, usage: u64) i64 {
     const pid: i64 = @bitCast(pid_bits);
-    if (options & ~@as(u64, 1) != 0) return -22;
-    if (pid == 0 or pid < -1) return -95; // Process-group waits need a real group model.
+    if (options & ~@as(u64, 1 | 2 | 8) != 0) return -22;
     if (status != 0) user.validate(status, 4, true) catch return -14;
     if (usage != 0) user.validate(usage, 144, true) catch return -14;
     const parent = root.sched.currentProcess();
     while (true) {
-        var matching = false;
-        // The single parent thread owns child registration/reap. Children only
-        // publish completion; they never remove themselves from these lists.
-        for (parent.children.items) |child| {
-            if (pid > 0 and child.id != pid) continue;
-            matching = true;
-            if (!child.exited.load(.acquire)) continue;
-            const code: u32 = (@as(u32, @bitCast(child.exit_status)) & 255) << 8;
-            if (status != 0) user.write(status, std.mem.asBytes(&code)) catch return -14;
-            if (usage != 0) {
-                const zero: [144]u8 = @splat(0);
-                user.write(usage, &zero) catch return -14;
-            }
-            const id = child.id;
-            child.deinit() catch return -16;
-            return id;
-        }
-        if (!matching) return -10;
+        const result = root.sched.linuxWaitChild(pid, options, status, usage);
+        if (result != 0) return result;
         if (options & 1 != 0) return 0;
-        if (parent.child_events.items.len > 32) return -11;
-        _ = event.awaitEvents(parent.child_events.items, true);
+        if (root.sched.linuxSignalPending()) return -4;
+        // Signals and every child transition notify this retained level-change
+        // hint. No borrowed child list survives the sleep, and KILL wakes wait4.
+        var events = [_]*event.Event{&parent.event};
+        _ = event.awaitEvents(&events, true);
     }
 }

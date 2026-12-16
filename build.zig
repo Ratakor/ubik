@@ -144,6 +144,23 @@ fn buildLinuxCat(b: *std.Build) *std.Build.Step.Compile {
     return program;
 }
 
+fn buildLinuxRegression(b: *std.Build) *std.Build.Step.Compile {
+    const program = b.addExecutable(.{
+        .name = "linux-regress",
+        .use_llvm = true,
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl }),
+            .optimize = .small,
+            .pic = false,
+            .link_libc = true,
+        }),
+    });
+    program.pie = false;
+    program.root_module.addCSourceFile(.{ .file = b.path("user/linux/regress.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+    return program;
+}
+
 fn buildSoftFloatRuntime(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
     const generator = b.addExecutable(.{
         .name = "soft_float_rt",
@@ -230,6 +247,7 @@ fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Com
                 "cp \"$4\" ", image_dir, "archive_root/bin/linux-hello && ",
                 "cp \"$5/bash\" ", image_dir, "archive_root/bin/bash && ",
                 "cp \"$6\" ", image_dir, "archive_root/bin/cat && ",
+                "cp \"$7\" ", image_dir, "archive_root/bin/linux-regress && ",
                 "mkdir -p ", image_dir, "archive_root/share/bash && ",
                 "cp \"$5/COPYING\" \"$5/provenance.json\" ", image_dir, "archive_root/share/bash/ && ",
             }) else "",
@@ -264,6 +282,7 @@ fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Com
         userland.addFileArg(b.path("tools/linux_userland.py"));
         command.addDirectoryArg(userland.addOutputDirectoryArg("linux-userland"));
         command.addFileArg(buildLinuxCat(b).getEmittedBin());
+        command.addFileArg(buildLinuxRegression(b).getEmittedBin());
     }
     return command;
 }

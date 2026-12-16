@@ -31,6 +31,13 @@ pub const TestCompletion = struct {
 
 pub const Process = struct {
     id: ubik.pid_t,
+    // Lifecycle-locked identity and coalesced, independently consumable wait reports.
+    pgid: ubik.pid_t = 0,
+    sid: ubik.pid_t = 0,
+    stopped: bool = false,
+    stop_report: u7 = 0,
+    continued_report: bool = false,
+    continue_epoch: usize = 0,
     name: [127:0]u8,
     parent: ?*Process,
     addr_space: *vmm.AddressSpace,
@@ -53,6 +60,7 @@ pub const Process = struct {
 
     exited: std.atomic.Value(bool),
     exit_status: i32,
+    exit_signal: u7 = 0,
     exec_epoch: std.atomic.Value(usize) = .init(0),
     linux_state: ?*@import("linux/state.zig").State = null,
     // Only forkLinux transfers ownership to the orphan reaper when parent is null.
@@ -127,6 +135,8 @@ pub const Process = struct {
             .linux_state = child_state,
             .linux_fork_child = allow_linux_parent,
         };
+        process.pgid = if (parent) |p| p.pgid else process.id;
+        process.sid = if (parent) |p| p.sid else process.id;
         if (parent) |p| {
             p.children.appendAssumeCapacity(process);
             p.child_events.appendAssumeCapacity(&process.event);
@@ -222,6 +232,7 @@ pub const Thread = struct {
     // enqueued_by_signal: bool, // TODO: for events
     reschedule_pending: bool = false,
     dying: bool = false,
+    stopped: bool = false,
     exit_status: i32 = 0,
     // gs_base
     fs_base: u64,
@@ -422,7 +433,18 @@ pub const Thread = struct {
             process.orphanLinuxChildren();
             process.exit_status = status;
             process.exited.store(true, .release);
+            if (process.parent) |parent| {
+                if (parent.linux_state) |state| {
+                    _ = @import("linux/signals.zig").post(state, 17, .{
+                        .code = if (process.exit_signal == 0) 1 else 2,
+                        .pid = process.id,
+                        .uid = process.user,
+                        .status = if (process.exit_signal == 0) status else process.exit_signal,
+                    });
+                }
+            }
             process.event.trigger(false);
+            if (process.parent) |parent| parent.event.notify();
             if (process.linux_fork_child and process.parent == null) queueOrphan(process);
         }
     }
@@ -579,10 +601,7 @@ pub fn installLinuxExec(replacement: *Process) !arch.Context {
         old_state.fds.cloneInto(&new_state.fds);
         new_state.fds.closeExec();
         old_state.signal_lock.lock();
-        new_state.signal_mask = old_state.signal_mask;
-        for (&new_state.actions, old_state.actions) |*action, previous| {
-            action.* = if (previous.handler == 1) previous else .{};
-        }
+        @import("linux/signals.zig").execTransferLocked(old_state, new_state);
         old_state.signal_lock.unlock();
         new_state.clear_child_tid = 0;
 
@@ -655,6 +674,7 @@ pub fn enqueue(thread: *Thread) !void {
 
 fn enqueueLocked(thread: *Thread) !void {
     if (thread.dying) return error.ThreadExiting;
+    if (thread.stopped or thread.waiting_event) return;
     if (thread.enqueued) return;
     if (thread.tickets == 0) return error.InvalidTickets;
     const tickets = try std.math.add(usize, total_tickets, thread.tickets);
@@ -741,6 +761,10 @@ fn schedHandler(ctx: *arch.Context) callconv(.{ .x86_64_sysv = .{} }) void {
         if (maybe_next_thread == null and !dying and isEnqueued(current_thread)) {
             apic.eoi();
             apic.timerOneShot(quantum, sched_vector);
+            if (ctx.cs & 3 == 3 and current_thread.process.linux_state != null) {
+                current_thread.ctx = ctx.*;
+                ctx.* = linuxReturnContext(current_thread);
+            }
             return;
         }
 
@@ -796,6 +820,10 @@ fn schedHandler(ctx: *arch.Context) callconv(.{ .x86_64_sysv = .{} }) void {
 
         apic.eoi();
         apic.timerOneShot(quantum, sched_vector);
+        if (next_thread.ctx.cs & 3 == 3 and next_thread.process.linux_state != null) {
+            var boundary = linuxReturnContext(next_thread);
+            contextSwitch(&boundary);
+        }
         contextSwitch(&next_thread.ctx);
     } else {
         cpu.current_thread = null;
@@ -865,6 +893,277 @@ pub fn eventWaitResult(thread: *Thread) usize {
 pub fn yieldAwait() void {
     std.debug.assert(!arch.interruptState());
     yield();
+}
+
+// This frame only redirects a ring-3 return. Never call signal delivery on IST1:
+// stop/exit may yield, and signal frames require the selected process's live CR3/FPU.
+fn linuxReturnContext(thread: *Thread) arch.Context {
+    var frame = thread.ctx;
+    frame.cs = gdt.kernel_code;
+    frame.ss = gdt.kernel_data;
+    frame.ds = gdt.kernel_data;
+    frame.es = gdt.kernel_data;
+    frame.rip = @intFromPtr(&linuxUserReturn);
+    frame.rsp = thread.kernel_stack - @sizeOf(u64);
+    frame.rflags = 2; // Copy the saved user frame before allowing preemption.
+    return frame;
+}
+
+fn linuxUserReturn() callconv(.c) noreturn {
+    var frame = currentThread().ctx;
+    @import("linux.zig").deliverSignals(&frame);
+    arch.disableInterrupts();
+    contextSwitch(&frame);
+}
+
+pub const JobIdentity = struct { pgid: ubik.pid_t, sid: ubik.pid_t };
+
+/// The terminal owns its foreground PGID; these APIs return values, never borrows.
+/// Do not hold a terminal lock while calling lifecycle APIs.
+pub fn currentJobIdentity() JobIdentity {
+    const old = lockLifecycle();
+    defer unlockLifecycle(old);
+    const process = currentProcess();
+    return .{ .pgid = process.pgid, .sid = process.sid };
+}
+
+pub fn groupInSession(pgid: i64, sid: i64) bool {
+    const old = lockLifecycle();
+    defer unlockLifecycle(old);
+    for (processes.items) |process| {
+        if (process.linux_state != null and !process.exited.load(.acquire) and
+            process.pgid == pgid and process.sid == sid) return true;
+    }
+    return false;
+}
+
+fn findLinuxProcess(pid: i64) ?*Process {
+    for (processes.items) |process| {
+        if (process.id == pid and process.linux_state != null and !process.exited.load(.acquire)) return process;
+    }
+    return null;
+}
+
+pub fn linuxGetpgid(pid: i64, session: bool) i64 {
+    if (pid < 0) return -22;
+    const old = lockLifecycle();
+    defer unlockLifecycle(old);
+    const process = if (pid == 0) currentProcess() else findLinuxProcess(pid) orelse return -3;
+    return if (session) process.sid else process.pgid;
+}
+
+pub fn linuxGetsid(pid: i64) i64 {
+    return linuxGetpgid(pid, true);
+}
+
+pub fn linuxSetpgid(pid: i64, group_id: i64) i64 {
+    if (pid < 0 or group_id < 0 or group_id > std.math.maxInt(ubik.pid_t)) return -22;
+    const old = lockLifecycle();
+    defer unlockLifecycle(old);
+    const caller = currentProcess();
+    const process = if (pid == 0) caller else findLinuxProcess(pid) orelse return -3;
+    if (process != caller and process.parent != caller) return -3;
+    if (process != caller and process.exec_epoch.load(.acquire) != 0) return -13;
+    if (process.sid != caller.sid or process.sid == process.id) return -1;
+    const pgid = if (group_id == 0) process.id else group_id;
+    if (pgid != process.id) {
+        var found = false;
+        for (processes.items) |member| {
+            if (member.linux_state != null and !member.exited.load(.acquire) and
+                member.pgid == pgid and member.sid == caller.sid) found = true;
+        }
+        if (!found) return -1;
+    }
+    process.pgid = @intCast(pgid);
+    return 0;
+}
+
+pub fn linuxSetsid() i64 {
+    const old = lockLifecycle();
+    defer unlockLifecycle(old);
+    const caller = currentProcess();
+    for (processes.items) |process| {
+        if (process.linux_state != null and process.pgid == caller.id) return -1;
+    }
+    caller.sid = caller.id;
+    caller.pgid = caller.id;
+    return caller.sid;
+}
+
+fn childJobEvent(process: *Process, code: i32, status: i32) void {
+    if (process.parent) |parent| {
+        if (parent.linux_state) |state| {
+            // SA_NOCLDSTOP suppresses SIGCHLD, not wait reports.
+            state.signal_lock.lock();
+            const suppressed = state.actions[16].flags & 1 != 0;
+            state.signal_lock.unlock();
+            if (!suppressed) _ = @import("linux/signals.zig").post(state, 17, .{
+                .code = code,
+                .pid = process.id,
+                .uid = process.user,
+                .status = status,
+            });
+        }
+        parent.event.notify();
+    }
+}
+
+// lifecycle -> signal (released) -> sched; never take lifecycle from sched_lock.
+fn resumeLinuxLocked(process: *Process, continued: bool) void {
+    if (continued) process.continue_epoch +%= 1;
+    const was_stopped = process.stopped;
+    process.stopped = false;
+    sched_lock.lock();
+    for (process.threads.items) |thread| {
+        thread.stopped = false;
+        if (!thread.dying and !thread.waiting_event) enqueueLocked(thread) catch unreachable;
+    }
+    sched_lock.unlock();
+    if (was_stopped and continued) {
+        process.continued_report = true;
+        childJobEvent(process, 6, 18); // CLD_CONTINUED
+    }
+}
+
+fn postLinuxLocked(sender: *Process, recipient: *Process, signal: u64) i64 {
+    const result = @import("linux/signals.zig").post(recipient.linux_state.?, signal, .{
+        .pid = sender.id,
+        .uid = sender.user,
+    });
+    if (result != 0 or signal == 0) return result;
+    if (signal == 18 or signal == 9) resumeLinuxLocked(recipient, signal == 18);
+    // wait4 sleeps on this event; notification is retained across registration.
+    recipient.event.notify();
+    return 0;
+}
+
+/// kill selectors and permissions are resolved while both sender and targets are pinned.
+pub fn linuxKill(pid: i64, signal: u64) i64 {
+    if (signal > 64) return -22;
+    if (signal > 31) return -95;
+    const old = lockLifecycle();
+    defer unlockLifecycle(old);
+    const sender = currentProcess();
+    var found = false;
+    var permitted = false;
+    for (processes.items) |target_process| {
+        if (target_process.linux_state == null or target_process.exited.load(.acquire)) continue;
+        const matches = if (pid > 0) target_process.id == pid else if (pid == 0)
+            target_process.pgid == sender.pgid
+        else if (pid == -1)
+            target_process.id != 1 and target_process != sender
+        else
+            -@as(i64, target_process.pgid) == pid;
+        if (!matches) continue;
+        found = true;
+        if (sender.user != 0 and sender.user != target_process.user and
+            !(signal == 18 and sender.sid == target_process.sid)) continue;
+        permitted = true;
+        const result = postLinuxLocked(sender, target_process, signal);
+        if (result != 0) return result;
+    }
+    if (permitted and signal != 0) notifyRunnable();
+    return if (permitted) 0 else if (found) -1 else -3;
+}
+
+/// Trusted terminal-generated signal, restricted to the terminal's owning session.
+/// Call after releasing the terminal lock. No user pointer or target borrow escapes.
+pub fn signalGroup(pgid: i64, sid: i64, signal: u64) i64 {
+    if (pgid <= 0 or signal > 31) return -22;
+    const old = lockLifecycle();
+    defer unlockLifecycle(old);
+    var found = false;
+    for (processes.items) |process| {
+        if (process.linux_state == null or process.exited.load(.acquire) or
+            process.pgid != pgid or process.sid != sid) continue;
+        found = true;
+        const result = postLinuxLocked(currentProcess(), process, signal);
+        if (result != 0) return result;
+    }
+    if (found and signal != 0) notifyRunnable();
+    return if (found) 0 else -3;
+}
+
+pub fn linuxContinueEpoch() usize {
+    const old = lockLifecycle();
+    defer unlockLifecycle(old);
+    return currentProcess().continue_epoch;
+}
+
+pub fn stopLinux(signal: u7, observed_epoch: usize) void {
+    const old = lockLifecycle();
+    const process = currentProcess();
+    const state = process.linux_state.?;
+    state.signal_lock.lock();
+    const killed = state.pending & (@as(u64, 1) << 8) != 0;
+    state.signal_lock.unlock();
+    if (!killed and process.continue_epoch == observed_epoch) {
+        process.stopped = true;
+        process.stop_report = signal;
+        sched_lock.lock();
+        for (process.threads.items) |thread| {
+            thread.stopped = true;
+            dequeueLocked(thread);
+        }
+        sched_lock.unlock();
+        childJobEvent(process, 5, signal); // CLD_STOPPED
+    }
+    unlockLifecycle(old);
+    // Reservation remains owned. A racing CONT/KILL may already have queued us.
+    while (true) {
+        const interrupts = arch.toggleInterrupts(false);
+        sched_lock.lock();
+        const stopped = currentThread().stopped;
+        sched_lock.unlock();
+        _ = arch.toggleInterrupts(interrupts);
+        if (!stopped) return;
+        yield();
+    }
+}
+
+pub fn linuxSignalPending() bool {
+    const state = currentProcess().linux_state.?;
+    const old = arch.toggleInterrupts(false);
+    defer _ = arch.toggleInterrupts(old);
+    state.signal_lock.lock();
+    defer state.signal_lock.unlock();
+    return state.pending & ~(state.signal_mask & ~@import("linux/signals.zig").unmaskable) != 0;
+}
+
+/// Poll/consume one wait report while group identity and child lifetime are pinned.
+pub fn linuxWaitChild(pid: i64, options: u64, status: u64, usage: u64) i64 {
+    const old = lockLifecycle();
+    defer unlockLifecycle(old);
+    const parent = currentProcess();
+    var matching = false;
+    for (parent.children.items) |child| {
+        if (pid > 0 and child.id != pid) continue;
+        if (pid == 0 and child.pgid != parent.pgid) continue;
+        if (pid < -1 and -@as(i64, child.pgid) != pid) continue;
+        matching = true;
+        const exited = child.exited.load(.acquire);
+        const stopped = !exited and options & 2 != 0 and child.stop_report != 0;
+        const continued = !exited and !stopped and options & 8 != 0 and child.continued_report;
+        if (!exited and !stopped and !continued) continue;
+        const code: u32 = if (exited)
+            (if (child.exit_signal != 0) child.exit_signal else (@as(u32, @bitCast(child.exit_status)) & 255) << 8)
+        else if (stopped)
+            (@as(u32, child.stop_report) << 8) | 0x7f
+        else
+            0xffff;
+        const memory = @import("user_memory.zig");
+        if (status != 0) memory.write(status, std.mem.asBytes(&code)) catch return -14;
+        if (usage != 0) {
+            const zero: [144]u8 = @splat(0);
+            memory.write(usage, &zero) catch return -14;
+        }
+        const id = child.id;
+        if (exited) child.deinitLocked() catch return -16 else if (stopped) {
+            child.stop_report = 0;
+        } else child.continued_report = false;
+        return id;
+    }
+    return if (matching) 0 else -10;
 }
 
 fn contextSwitch(ctx: *arch.Context) noreturn {

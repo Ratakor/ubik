@@ -79,6 +79,7 @@ pub fn run(_: ?*anyopaque) callconv(.c) void {
     root.arch.idt.registerHandler(2, nmiHandler);
     execute("/bin/linux-probe", &.{"linux-probe"});
     execute("/bin/linux-hello", &.{"linux-hello"});
+    execute("/bin/linux-regress", &.{"linux-regress"});
     execute("/bin/bash", &.{
         "bash", "--noprofile", "--norc", "-c",
         \\echo UBIK BASH hello || exit 10
