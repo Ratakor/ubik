@@ -8,12 +8,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "regress:%d: %s errno=%d\n", __LINE__, #x, errno); exit(1); } } while (0)
 static volatile sig_atomic_t caught;
 static volatile sig_atomic_t sender;
 static sigjmp_buf escape;
+static volatile sig_atomic_t resumed;
+static void continued(int sig) { (void)sig; resumed = 1; }
 static void handler(int sig, siginfo_t *info, void *context) {
     (void)context;
     if (sig == SIGUSR1) {
@@ -31,9 +34,17 @@ static int wait_for(pid_t child, int *status, int options) {
 }
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--spin") == 0) {
+        CHECK(signal(SIGCONT, continued) != SIG_ERR);
         printf("UBIK LINUX foreground %s READY\n", argv[2]);
         fflush(stdout);
-        for (;;) __asm__ volatile("pause");
+        for (;;) {
+            if (resumed && tcgetpgrp(STDIN_FILENO) == getpgrp()) {
+                resumed = 0;
+                puts("UBIK LINUX foreground resumed READY");
+                fflush(stdout);
+            }
+            __asm__ volatile("pause");
+        }
     }
     struct sigaction action = { .sa_sigaction = handler, .sa_flags = SA_SIGINFO };
     CHECK(sigemptyset(&action.sa_mask) == 0);
