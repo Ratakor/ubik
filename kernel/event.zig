@@ -19,6 +19,22 @@ pub const Event = struct {
     // Includes awakened waiters until awaitEvents has finished touching this event.
     waiter_count: usize = 0,
 
+    /// Level-change hint: wake listeners, or retain one coalesced notification.
+    /// Callers must recheck their condition after every wait.
+    pub fn notify(self: *Event) void {
+        const old_state = arch.toggleInterrupts(false);
+        defer _ = arch.toggleInterrupts(old_state);
+        self.lock.lock();
+        defer self.lock.unlock();
+
+        var delivered = false;
+        for (self.listeners[0..self.listener_count]) |listener| {
+            if (sched.wakeEventWait(listener.thread, listener.which)) delivered = true;
+        }
+        self.listener_count = 0;
+        if (!delivered) self.pending = 1;
+    }
+
     pub fn trigger(self: *Event, drop: bool) void {
         const old_state = arch.toggleInterrupts(false);
         defer _ = arch.toggleInterrupts(old_state);
