@@ -74,7 +74,7 @@ pub const Node = struct {
         // free_context_dir
         // rewinddir
         // TODO: use a stream for DIR
-        // readdir: *const fn (node: *Node, index: usize) ReadDirError!*DirectoryEntry = @ptrCast(&stubFn),
+        next_child: ?*const fn (node: *Node, cookie: *usize) ?*Node = null,
 
         open: *const fn (node: *Node, flags: u64) OpenError!void = @ptrCast(&stubFn),
         close: *const fn (node: *Node) void = @ptrCast(&stubFn),

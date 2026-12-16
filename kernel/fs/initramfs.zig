@@ -14,6 +14,7 @@ const Inode = struct {
 
     const vtable: vfs.Node.VTable = .{
         .lookup = lookup,
+        .next_child = nextChild,
         .read = read,
         .open = open,
         .close = close,
@@ -22,6 +23,14 @@ const Inode = struct {
 
     fn fromNode(node: *vfs.Node) *Inode {
         return @ptrCast(@alignCast(node.context));
+    }
+
+    fn nextChild(node: *vfs.Node, cookie: *usize) ?*vfs.Node {
+        var iterator = fromNode(node).children.iterator();
+        iterator.index = @intCast(cookie.*);
+        const entry = iterator.next() orelse return null;
+        cookie.* = iterator.index;
+        return &entry.value_ptr.*.node;
     }
 
     fn lookup(node: *vfs.Node, name: []const u8) vfs.LookupError!*vfs.Node {

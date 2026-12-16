@@ -122,6 +122,21 @@ fn statValue(value: ubik.Stat) LinuxStat {
     };
 }
 
+pub fn statAt(dirfd: i32, address: u64, out: u64, flags: u64) i64 {
+    if (flags & ~@as(u64, 0x1900) != 0) return -22;
+    var buffer: [path_max]u8 = undefined;
+    const name = memory.string(address, &buffer) catch |err| return errno(err);
+    if (name.len == 0 and flags & 0x1000 != 0 and dirfd != -100) return fstat(@bitCast(@as(i64, dirfd)), out);
+    if (name.len != 0 and (dirfd == -100 or name[0] == '/')) return stat(address, out);
+    if (name.len == 0 and flags & 0x1000 != 0) {
+        const info = io.statPath("/") catch |err| return errno(err);
+        const value = statValue(info);
+        memory.write(out, std.mem.asBytes(&value)) catch |err| return errno(err);
+        return 0;
+    }
+    return if (name.len == 0) -2 else -95;
+}
+
 pub fn stat(address: u64, out: u64) i64 {
     var buffer: [path_max]u8 = undefined;
     const normalized = path(address, &buffer) catch |err| return errno(err);

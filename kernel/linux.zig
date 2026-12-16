@@ -83,6 +83,7 @@ pub export fn linuxSyscallDispatch(ctx: *root.arch.Context) callconv(.{ .x86_64_
         13 => environment.sigaction(ctx.rdi, ctx.rsi, ctx.rdx, ctx.r10),
         14 => environment.sigprocmask(ctx.rdi, ctx.rsi, ctx.rdx, ctx.r10),
         16 => files.ioctl(ctx.rdi, ctx.rsi, ctx.rdx),
+        19 => files.readv(ctx.rdi, ctx.rsi, ctx.rdx),
         20 => files.writev(ctx.rdi, ctx.rsi, ctx.rdx),
         21 => files.access(ctx.rdi, ctx.rsi),
         22 => files.pipe(ctx.rdi, 0),
@@ -131,6 +132,9 @@ pub export fn linuxSyscallDispatch(ctx: *root.arch.Context) callconv(.{ .x86_64_
         121 => root.sched.linuxGetpgid(@bitCast(ctx.rdi), false),
         127 => signals.sigpending(ctx.rdi, ctx.rsi),
         158 => archPrctl(ctx.rdi, ctx.rsi),
+        217 => files.getdents(ctx.rdi, ctx.rsi, ctx.rdx),
+        262 => environment.statAt(@bitCast(@as(u32, @truncate(ctx.rdi))), ctx.rsi, ctx.rdx, ctx.r10),
+        257 => if (@as(i32, @truncate(@as(i64, @bitCast(ctx.rdi)))) == -100) files.open(ctx.rsi, ctx.rdx, ctx.r10) else -95,
         204 => blk: {
             if (ctx.rdi != 0 and ctx.rdi != @as(u64, @intCast(process.id))) break :blk -3;
             var mask: [128]u8 = @splat(0);

@@ -81,11 +81,37 @@ pub fn write(fd: u64, address: u64, length: u64) i64 {
     return @intCast(file.write(buffer[0..count]) catch |err| return outputError(err));
 }
 
+const Iovec = extern struct { base: u64, length: u64 };
+
+pub fn readv(fd: u64, address: u64, count: u64) i64 {
+    if (count > 1024) return -22;
+    const file = table().acquire(fd) catch |err| return errno(err);
+    defer file.release();
+    var storage: [1024]Iovec = undefined;
+    const vectors = storage[0..@intCast(count)];
+    user.read(address, std.mem.sliceAsBytes(vectors)) catch |err| return errno(err);
+    var wanted: usize = 0;
+    for (vectors) |vector| {
+        user.validate(vector.base, vector.length, true) catch |err| return errno(err);
+        wanted += @min(io.max_chunk - wanted, vector.length);
+    }
+    if (wanted == 0) return 0;
+    var buffer: [io.max_chunk]u8 = undefined;
+    const received = file.read(buffer[0..wanted]) catch |err| return errno(err);
+    var copied: usize = 0;
+    for (vectors) |vector| {
+        if (copied == received) break;
+        const length = @min(received - copied, vector.length);
+        user.write(vector.base, buffer[copied..][0..length]) catch |err| return if (copied == 0) errno(err) else @intCast(copied);
+        copied += length;
+    }
+    return @intCast(copied);
+}
+
 pub fn writev(fd: u64, address: u64, count: u64) i64 {
     if (count > 1024) return -22;
     const file = table().acquire(fd) catch |err| return errno(err);
     defer file.release();
-    const Iovec = extern struct { base: u64, length: u64 };
     var storage: [1024]Iovec = undefined;
     const vectors = storage[0..@intCast(count)];
     user.read(address, std.mem.sliceAsBytes(vectors)) catch |err| return errno(err);
@@ -121,6 +147,17 @@ pub fn writev(fd: u64, address: u64, count: u64) i64 {
         }
     }
     return written;
+}
+
+pub fn getdents(fd: u64, address: u64, length: u64) i64 {
+    const file = table().acquire(fd) catch |err| return errno(err);
+    defer file.release();
+    var buffer: [io.max_chunk]u8 = undefined;
+    const chunk = buffer[0..@min(length, buffer.len)];
+    user.validate(address, chunk.len, true) catch |err| return errno(err);
+    const count = file.getdents(chunk) catch |err| return errno(err);
+    user.write(address, chunk[0..count]) catch |err| return errno(err);
+    return @intCast(count);
 }
 
 pub fn seek(fd: u64, offset: u64, whence: u64) i64 {

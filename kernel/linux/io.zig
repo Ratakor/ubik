@@ -23,6 +23,8 @@ pub const O = struct {
     pub const APPEND: u64 = 1024;
     pub const NONBLOCK: u64 = 0x800;
     pub const LARGEFILE: u64 = 0x8000;
+    pub const DIRECTORY: u64 = 0x10000;
+    pub const NOFOLLOW: u64 = 0x20000;
     pub const CLOEXEC: u64 = 0x80000;
 };
 pub const Error = vfs.LookupError || vfs.ReadError || ramfs.Error || terminal.Error || error{
@@ -147,6 +149,12 @@ pub const OpenFile = struct {
     pub fn seek(self: *OpenFile, off: i64, whence: u64) Error!i64 {
         self.lock.lock();
         defer self.lock.unlock();
+        if (self.backing == .node and self.backing.node.kind == .directory) {
+            if (whence == 1 and off == 0) return self.offset;
+            if (whence != 0 or off != 0) return error.InvalidArgument;
+            self.offset = 0;
+            return 0;
+        }
         const size = switch (self.backing) {
             .node => |node| node.stat.size,
             .ram => |file| file.stat().size,
@@ -162,6 +170,49 @@ pub const OpenFile = struct {
         if (result < 0) return error.InvalidOffset;
         self.offset = result;
         return result;
+    }
+
+    pub fn getdents(self: *OpenFile, bytes: []u8) Error!usize {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.backing != .node or self.backing.node.kind != .directory) return error.NotDirectory;
+        const node = self.backing.node;
+        const next = node.vtable.next_child orelse return error.OperationNotSupported;
+        var used: usize = 0;
+        while (true) {
+            var cookie: usize = @intCast(self.offset);
+            const child = switch (cookie) {
+                0 => node,
+                1 => node.parent,
+                else => blk: {
+                    cookie -= 2;
+                    const entry = next(node, &cookie) orelse break;
+                    cookie += 1;
+                    break :blk entry;
+                },
+            };
+            const name = switch (self.offset) {
+                0 => ".",
+                1 => "..",
+                else => child.name,
+            };
+            cookie += 1;
+            const length = std.mem.alignForward(usize, 19 + name.len + 1, 8);
+            if (length > bytes.len - used) {
+                if (used == 0) return error.InvalidArgument;
+                break;
+            }
+            const record = bytes[used..][0..length];
+            @memset(record, 0);
+            std.mem.writeInt(u64, record[0..8], @intCast(child.stat.ino), .little);
+            std.mem.writeInt(u64, record[8..16], cookie, .little);
+            std.mem.writeInt(u16, record[16..18], @intCast(length), .little);
+            record[18] = if (child.kind == .directory) 4 else 8;
+            @memcpy(record[19..][0..name.len], name);
+            self.offset = @intCast(cookie);
+            used += length;
+        }
+        return used;
     }
 
     pub fn poll(self: *OpenFile) u16 {
@@ -232,7 +283,7 @@ pub const Table = struct {
 
     pub fn open(self: *Table, path: []const u8, flags: u64, mode: ubik.mode_t) Error!u64 {
         try validatePath(path);
-        const allowed = 3 | O.CREAT | O.EXCL | O.NOCTTY | O.TRUNC | O.APPEND | O.NONBLOCK | O.LARGEFILE | O.CLOEXEC;
+        const allowed = 3 | O.CREAT | O.EXCL | O.NOCTTY | O.TRUNC | O.APPEND | O.NONBLOCK | O.LARGEFILE | O.DIRECTORY | O.NOFOLLOW | O.CLOEXEC;
         if (flags & ~@as(u64, allowed) != 0 or flags & 3 == 3) return error.InvalidArgument;
         if (flags & O.TRUNC != 0 and flags & 3 == O.RDONLY) return error.InvalidArgument;
         // Allocate before creating/truncating a persistent RAM entry.
@@ -240,17 +291,20 @@ pub const Table = struct {
         errdefer root.allocator.destroy(file);
         const status = flags & (3 | O.APPEND | O.NONBLOCK | O.LARGEFILE);
         if (std.mem.eql(u8, path, "/dev/tty") or std.mem.eql(u8, path, "/dev/console")) {
+            if (flags & O.DIRECTORY != 0) return error.NotDirectory;
             file.* = .{ .flags = status, .backing = .console };
         } else if (std.mem.eql(u8, path, "/dev/null")) {
+            if (flags & O.DIRECTORY != 0) return error.NotDirectory;
             file.* = .{ .flags = status, .backing = .null_device };
         } else if (ramfs.contains(path)) {
+            if (flags & O.DIRECTORY != 0) return if (std.mem.eql(u8, path, "/tmp")) error.OperationNotSupported else error.NotDirectory;
             const ram = try ramfs.open(path, flags & O.CREAT != 0, flags & O.EXCL != 0, mode);
             file.* = .{ .flags = status, .backing = .{ .ram = ram } };
         } else {
             if (flags & (O.CREAT | O.TRUNC) != 0 or flags & 3 != O.RDONLY) return error.ReadOnlyFileSystem;
             const node = try vfs.lookup(path);
-            if (node.kind == .directory) return error.IsDir;
-            if (node.kind != .file) return error.OperationNotSupported;
+            if (flags & O.DIRECTORY != 0 and node.kind != .directory) return error.NotDirectory;
+            if (node.kind != .file and node.kind != .directory) return error.OperationNotSupported;
             if (node.stat.size < 0) return error.InvalidOffset;
             file.* = .{ .flags = status, .backing = .{ .node = node } };
         }
