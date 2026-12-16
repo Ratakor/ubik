@@ -9,11 +9,18 @@ pub const max_image_size = 16 * 1024 * 1024;
 pub fn createLinuxFromFile(start: *vfs.Node, path: []const u8, argv: []const []const u8, environ: []const []const u8) !*sched.Process {
     const image = try vfs.readFileAt(root.allocator, start, path, max_image_size);
     defer root.allocator.free(image);
+    return createLinux(image, argv, environ);
+}
+
+/// Construct an exclusively owned Linux image from VFS or RAM-file bytes.
+/// The first user thread is unstarted and unqueued, suitable for exec transfer.
+pub fn createLinux(image: []const u8, argv: []const []const u8, environ: []const []const u8) !*sched.Process {
     const process = try sched.Process.init(null, null);
     errdefer process.deinit() catch unreachable;
     const state = try root.allocator.create(@import("linux/state.zig").State);
     state.* = .{};
     process.linux_state = state;
+    try state.fds.initConsole();
     const aux = try elf.loadLinux(image, process.addr_space);
     var image_end: u64 = 0;
     for (process.addr_space.mmap_ranges.items) |range| image_end = @max(image_end, range.base + range.length);

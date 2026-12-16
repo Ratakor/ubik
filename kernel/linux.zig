@@ -5,52 +5,8 @@ const native = @import("syscall.zig");
 const user = @import("user_memory.zig");
 const memory = @import("linux/memory.zig");
 const environment = @import("linux/environment.zig");
-
-fn fault(err: user.Error) i64 {
-    return if (err == error.NameTooLong) -36 else -14;
-}
-
-fn open(address: u64, flags: u64) i64 {
-    var buffer: [4096]u8 = undefined;
-    const path = environment.path(address, &buffer) catch |err| return fault(err);
-    const node = root.vfs.lookup(path) catch |err| return switch (err) {
-        error.FileNotFound => -2,
-        error.NotDirectory => -20,
-        else => -22,
-    };
-    if (flags & (3 | 0x40 | 0x200 | 0x400) != 0) return -30;
-    if (flags & ~@as(u64, 0x80000 | 0x8000 | 0x800 | 0x100) != 0) return -22;
-    const process = root.sched.currentProcess();
-    process.fds_lock.lock();
-    defer process.fds_lock.unlock();
-    return @intCast(process.fds.open(node) catch |err| return switch (err) {
-        error.NoDescriptors => -24,
-        error.IsDir => -21,
-        else => -22,
-    });
-}
-
-fn writev(fd: u64, pointer: u64, count: u64) i64 {
-    if (fd != 1 and fd != 2) return -9;
-    if (count > 1024) return -22;
-    const Iovec = extern struct { base: u64, length: u64 };
-    var storage: [1024]Iovec = undefined;
-    const vectors = storage[0..@intCast(count)];
-    user.read(pointer, std.mem.sliceAsBytes(vectors)) catch return -14;
-    var total: u64 = 0;
-    for (vectors) |vector| {
-        if (vector.length > native.max_write - total) return -22;
-        user.validate(vector.base, vector.length, false) catch return -14;
-        total += vector.length;
-    }
-    var written: i64 = 0;
-    for (vectors) |vector| {
-        const result = native.write(fd, vector.base, vector.length);
-        if (result < 0) return if (written == 0) result else written;
-        written += result;
-    }
-    return written;
-}
+const files = @import("linux/files.zig");
+const process_ops = @import("linux/process.zig");
 
 fn archPrctl(code: u64, address: u64) i64 {
     switch (code) {
@@ -89,35 +45,47 @@ pub export fn linuxSyscallDispatch(ctx: *root.arch.Context) callconv(.{ .x86_64_
     const state = process.linux_state.?;
     const number = ctx.rax;
     const value: i64 = switch (number) {
-        0 => if (ctx.rdi == 0) 0 else native.read(ctx.rdi, ctx.rsi, ctx.rdx),
-        1 => native.write(ctx.rdi, ctx.rsi, ctx.rdx),
-        2 => open(ctx.rdi, ctx.rsi),
-        3 => native.close(ctx.rdi),
+        0 => files.read(ctx.rdi, ctx.rsi, ctx.rdx),
+        1 => files.write(ctx.rdi, ctx.rsi, ctx.rdx),
+        2 => files.open(ctx.rdi, ctx.rsi, ctx.rdx),
+        3 => files.close(ctx.rdi),
         4, 6 => environment.stat(ctx.rdi, ctx.rsi),
         5 => environment.fstat(ctx.rdi, ctx.rsi),
+        8 => files.seek(ctx.rdi, ctx.rsi, ctx.rdx),
         9 => memory.mmap(ctx.rdi, ctx.rsi, ctx.rdx, ctx.r10, ctx.r8, ctx.r9),
         11 => memory.munmap(ctx.rdi, ctx.rsi),
         12 => memory.brk(ctx.rdi),
         13 => environment.sigaction(ctx.rdi, ctx.rsi, ctx.rdx, ctx.r10),
         14 => environment.sigprocmask(ctx.rdi, ctx.rsi, ctx.rdx, ctx.r10),
-        16 => if (ctx.rdi <= 2) -25 else blk: {
-            process.fds_lock.lock();
-            defer process.fds_lock.unlock();
-            _ = process.fds.get(ctx.rdi) catch break :blk -9;
-            break :blk -25; // No controlling terminal in the noninteractive target.
-        },
-        20 => writev(ctx.rdi, ctx.rsi, ctx.rdx),
+        16 => files.ioctl(ctx.rdi),
+        20 => files.writev(ctx.rdi, ctx.rsi, ctx.rdx),
+        21 => files.access(ctx.rdi, ctx.rsi),
+        22 => files.pipe(ctx.rdi, 0),
         24 => blk: {
             root.sched.yield();
             break :blk 0;
         },
+        32 => files.dup(ctx.rdi),
+        33 => files.dup2(ctx.rdi, ctx.rsi, 0, false),
         39, 186 => process.id,
+        56 => if (ctx.rdi == 17 and ctx.rsi == 0) process_ops.fork(ctx, false) else -22,
+        57 => process_ops.fork(ctx, false),
+        58 => process_ops.fork(ctx, true),
+        59 => process_ops.execve(ctx, ctx.rdi, ctx.rsi, ctx.rdx),
         60, 231 => exit(ctx.rdi),
+        61 => process_ops.wait4(ctx.rdi, ctx.rsi, ctx.rdx, ctx.r10),
         63 => environment.uname(ctx.rdi),
+        72 => files.fcntl(ctx.rdi, ctx.rsi, ctx.rdx),
         79 => environment.getcwd(ctx.rdi, ctx.rsi),
+        95 => blk: {
+            const previous = process.umask;
+            process.umask = @truncate(ctx.rdi & 0o777);
+            break :blk previous;
+        },
+        97 => environment.prlimit(0, ctx.rdi, 0, ctx.rsi),
         102, 107 => process.user,
         104, 108 => process.group,
-        110 => if (process.parent) |parent| parent.id else 1,
+        110 => root.sched.currentParentId(),
         111 => process.id,
         118 => environment.getresuid(ctx.rdi, ctx.rsi, ctx.rdx),
         120 => environment.getresgid(ctx.rdi, ctx.rsi, ctx.rdx),
@@ -136,6 +104,8 @@ pub export fn linuxSyscallDispatch(ctx: *root.arch.Context) callconv(.{ .x86_64_
             state.clear_child_tid = ctx.rdi;
             break :blk process.id;
         },
+        292 => files.dup2(ctx.rdi, ctx.rsi, ctx.rdx, true),
+        293 => files.pipe(ctx.rdi, ctx.rsi),
         302 => environment.prlimit(ctx.rdi, ctx.rsi, ctx.rdx, ctx.r10),
         else => blk: {
             root.serial.print("UBIK LINUX unsupported nr={d} args=0x{x},0x{x},0x{x},0x{x},0x{x},0x{x}\n", .{

@@ -5,6 +5,7 @@ const root = @import("root");
 const ubik = @import("ubik");
 const memory = @import("../user_memory.zig");
 const SignalAction = @import("state.zig").SignalAction;
+const io = @import("io.zig");
 
 const path_max = 4096; // Includes the terminating NUL.
 const unmaskable: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
@@ -49,6 +50,7 @@ comptime {
 fn errno(err: anyerror) i64 {
     return switch (err) {
         error.Fault => -14,
+        error.BadFileDescriptor => -9,
         error.NameTooLong => -36,
         error.FileNotFound => -2,
         error.NotDirectory => -20,
@@ -123,26 +125,18 @@ pub fn stat(address: u64, out: u64) i64 {
     var buffer: [path_max]u8 = undefined;
     const normalized = path(address, &buffer) catch |err| return errno(err);
     if (normalized.len == 0) return -2;
-    const node = root.vfs.lookup(normalized) catch |err| return errno(err);
-    const value = statValue(node.stat);
+    const info = io.statPath(normalized) catch |err| return errno(err);
+    const value = statValue(info);
     memory.write(out, std.mem.asBytes(&value)) catch |err| return errno(err);
     return 0;
 }
 
 pub fn fstat(fd: u64, out: u64) i64 {
-    var value: LinuxStat = undefined;
-    if (fd < 3) {
-        // Serial stdio is a character device, not a terminal with termios.
-        value = .{ .mode = ubik.S.IFCHR | 0o666, .nlink = 1 };
-    } else {
-        const interrupts = root.arch.toggleInterrupts(false);
-        defer _ = root.arch.toggleInterrupts(interrupts);
-        const process = root.sched.currentProcess();
-        process.fds_lock.lock();
-        defer process.fds_lock.unlock();
-        const descriptor = process.fds.get(fd) catch return -9;
-        value = statValue(descriptor.node.stat);
-    }
+    const interrupts = root.arch.toggleInterrupts(false);
+    defer _ = root.arch.toggleInterrupts(interrupts);
+    const file = root.sched.currentProcess().linux_state.?.fds.acquire(fd) catch |err| return errno(err);
+    defer file.release();
+    const value = statValue(file.stat() catch |err| return errno(err));
     memory.write(out, std.mem.asBytes(&value)) catch |err| return errno(err);
     return 0;
 }
@@ -192,7 +186,7 @@ pub fn prlimit(pid: u64, resource: u64, newptr: u64, oldptr: u64) i64 {
         3 => @import("../user_stack.zig").size,
         4 => 0, // CORE: no core dumps.
         6 => 1024, // NPROC: compatibility bound, not a new enforcement policy.
-        7 => 35, // NOFILE: three serial descriptors plus 32 file slots.
+        7 => io.max_open,
         9 => 256 * 1024 * 1024, // AS: compatibility bound, not aggregate accounting.
         else => return -22,
     };

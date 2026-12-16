@@ -8,10 +8,13 @@ const user_memory = @import("../../user_memory.zig");
 const State = @import("../../linux/state.zig").State;
 const SignalAction = @import("../../linux/state.zig").SignalAction;
 const fd = @import("../../fd.zig");
+const io = @import("../../linux/io.zig");
+const ramfs = @import("../../linux/ramfs.zig");
 pub const vmm = @import("../../mm/vmm.zig");
 pub const vfs = @import("../../vfs.zig");
 pub const SpinLock = @import("lock").SpinLock;
-pub const allocator = testing.allocator;
+var failing_allocator = testing.FailingAllocator.init(testing.allocator, .{});
+pub const allocator = failing_allocator.allocator();
 pub const time = struct {
     pub const realtime: ubik.timespec = .{};
 };
@@ -28,9 +31,25 @@ pub const arch = struct {
     var cr3: u64 = 0;
     pub const Context = struct {};
     pub const idt = struct {};
+    pub const gdt = struct {};
+    pub const cpu = struct {
+        pub const fpu_storage_alignment = 64;
+    };
+    pub fn interruptState() bool {
+        return interrupts;
+    }
+    pub fn in(comptime T: type, _: u16) T {
+        @panic("unexpected console I/O");
+    }
+    pub fn out(comptime T: type, _: u16, _: T) void {
+        @panic("unexpected console I/O");
+    }
     pub const apic = struct {
         pub const lapic_base = 0;
-        pub fn sendIPI(_: u32, _: struct { vector: u8 }) void {
+        pub fn timerStop() void {
+            @panic("host tests must not enter the scheduler");
+        }
+        pub fn sendIPI(_: u32, _: struct { vector: u8, destination_shorthand: enum { self, all_including_self } = .all_including_self }) void {
             @panic("unexpected IPI");
         }
     };
@@ -51,7 +70,13 @@ pub const arch = struct {
 };
 pub const smp = struct {
     pub var initialized = false;
-    const Cpu = struct { tlb_shootdown_cr3: u64 = 0, lapic_id: u32 = 0 };
+    const Cpu = struct {
+        // event.zig imports the production scheduler directly. No host thread
+        // is installed: any accidental blocking wait fails instead of sleeping.
+        current_thread: ?*@import("../../sched.zig").Thread = null,
+        tlb_shootdown_cr3: u64 = 0,
+        lapic_id: u32 = 0,
+    };
     var storage: [1]Cpu = .{.{}};
     pub var cpus: []Cpu = &storage;
     pub fn thisCpu() *Cpu {
@@ -128,6 +153,7 @@ fn map(address: u64, count: usize, prot: i32) !u64 {
 }
 fn setup() !void {
     std.debug.assert(pmm.live == 0);
+    failing_allocator = .init(testing.allocator, .{});
     pmm.fail = false;
     // Dirty free storage makes zero-fill assertions meaningful on every test.
     @memset(std.mem.asBytes(&pmm.storage), 0xa5);
@@ -143,6 +169,7 @@ fn setup() !void {
     sched.process = .{ .addr_space = try vmm.AddressSpace.init(), .linux_state = &state };
     errdefer sched.process.addr_space.deinit();
     _ = try map(base, 1, rw);
+    try state.fds.initConsole();
     directory = .{ .name = &.{}, .context = &directory, .vtable = &nodes, .kind = .directory, .stat = std.mem.zeroes(ubik.Stat), .refcount = 0, .parent = &directory };
     file = .{ .name = &.{}, .context = &file, .vtable = &nodes, .kind = .file, .stat = std.mem.zeroes(ubik.Stat), .refcount = 0, .parent = &directory };
     file.stat = .{ .dev = 11, .ino = 22, .nlink = 3, .mode = ubik.S.IFREG | 0o640, .uid = 123, .gid = 456, .rdev = 77, .size = 513, .blksize = 512, .blocks = 2, .atim = .{ .sec = 101, .nsec = 102 }, .mtim = .{ .sec = 201, .nsec = 202 }, .ctim = .{ .sec = 301, .nsec = 302 }, .birthtim = .{} };
@@ -165,6 +192,8 @@ fn teardown() void {
     released(true) catch @panic("IRQ or lock leak");
     pmm.fail = false;
     sched.process.fds.clear();
+    state.deinit(allocator);
+    ramfs.resetForTesting() catch @panic("live RAM file at fixture teardown");
     vfs.root_node = undefined;
     sched.process.addr_space.deinit();
     pmm.free(@intFromPtr(kernel.pml4), 1);
@@ -372,7 +401,7 @@ test "stat and fstat reject bad copy pointers without partial output" {
     try setup();
     defer teardown();
     try string("file");
-    const number = try sched.process.fds.open(&file);
+    const number = try state.fds.open("/file", 0, 0);
     try result(0, environment.fstat(number, base + 512));
     try result(0, environment.stat(base, base + 768));
     try testing.expectEqualSlices(u8, &(try get([144]u8, base + 512)), &(try get([144]u8, base + 768)));
@@ -504,7 +533,7 @@ test "prlimit queries supported fixed bounds and rejects updates pid resource an
         .{ .resource = 3, .bound = @import("../../user_stack.zig").size },
         .{ .resource = 4, .bound = 0 },
         .{ .resource = 6, .bound = 1024 },
-        .{ .resource = 7, .bound = 35 },
+        .{ .resource = 7, .bound = 64 },
         .{ .resource = 9, .bound = 256 * 1024 * 1024 },
     };
     for (cases) |c| {
@@ -537,4 +566,355 @@ test "syscalls preserve disabled IRQ state and release every exposed lock" {
     try result(0, environment.sigprocmask(0, 0, base, 8));
     try result(-14, environment.sigprocmask(0, user_end, 0, 8));
     try released(false);
+}
+
+fn expectRead(open_file: *io.OpenFile, expected: []const u8) !void {
+    var buffer: [io.max_chunk]u8 = undefined;
+    const count = try open_file.read(buffer[0..expected.len]);
+    try testing.expectEqual(expected.len, count);
+    try testing.expectEqualSlices(u8, expected, buffer[0..count]);
+}
+
+test "Linux dup shares offsets and status flags but not descriptor cloexec" {
+    try setup();
+    defer teardown();
+    const table = &state.fds;
+    const original = try table.open("/tmp/shared", io.O.CREAT | io.O.RDWR | io.O.CLOEXEC, 0o640);
+    const pin = try table.acquire(original);
+    defer pin.release();
+    try testing.expectEqual(@as(usize, 6), try pin.write("abcdef"));
+    _ = try pin.seek(0, 0);
+    const duplicate = try table.dup(original, 10, false);
+    try testing.expectEqual(@as(u64, 10), duplicate);
+    const other = try table.acquire(duplicate);
+    defer other.release();
+    try testing.expect(pin == other);
+    try expectRead(pin, "ab");
+    try expectRead(other, "cd");
+    try result(1, try table.fcntl(original, 1, 0));
+    try result(0, try table.fcntl(duplicate, 1, 0));
+    try result(0, try table.fcntl(duplicate, 4, io.O.APPEND | io.O.NONBLOCK | io.O.WRONLY));
+    try result(io.O.RDWR | io.O.APPEND | io.O.NONBLOCK, try table.fcntl(original, 3, 0));
+    try testing.expectEqual(original, try table.dup2(original, original, false));
+    try result(1, try table.fcntl(original, 1, 0));
+    const exec_dup: u64 = @intCast(try table.fcntl(original, 1030, 20));
+    try result(1, try table.fcntl(exec_dup, 1, 0));
+    const replacement = try table.open("/tmp/replaced", io.O.CREAT | io.O.RDWR, 0o600);
+    try testing.expectEqual(replacement, try table.dup2(original, replacement, false));
+    try result(0, try table.fcntl(replacement, 1, 0));
+    try testing.expectEqual(@as(usize, 6), pin.refs.load(.acquire));
+    table.closeExec();
+    try testing.expectError(error.BadFileDescriptor, table.acquire(original));
+    try testing.expectError(error.BadFileDescriptor, table.acquire(exec_dup));
+    try testing.expectEqual(@as(usize, 4), pin.refs.load(.acquire));
+    table.closeAll();
+    try testing.expectEqual(@as(usize, 2), pin.refs.load(.acquire));
+    try expectRead(other, "ef");
+    try unlocked(&table.lock);
+    try unlocked(&pin.lock);
+}
+
+test "Linux clone replaces destination refs and preserves shared descriptions" {
+    try setup();
+    defer teardown();
+    var child: io.Table = .{};
+    defer child.closeAll();
+    const original = try state.fds.open("/tmp/clone", io.O.CREAT | io.O.RDWR | io.O.CLOEXEC, 0o600);
+    const pin = try state.fds.acquire(original);
+    defer pin.release();
+    _ = try pin.write("clone");
+    _ = try pin.seek(0, 0);
+    const replaced = try child.open("/tmp/old-child", io.O.CREAT | io.O.RDWR, 0o600);
+    const old_pin = try child.acquire(replaced);
+    defer old_pin.release();
+    state.fds.cloneInto(&child);
+    try testing.expectEqual(@as(usize, 1), old_pin.refs.load(.acquire));
+    try testing.expectEqual(@as(usize, 3), pin.refs.load(.acquire));
+    state.fds.cloneInto(&state.fds);
+    try testing.expectEqual(@as(usize, 3), pin.refs.load(.acquire));
+    try result(1, try child.fcntl(original, 1, 0));
+    const child_pin = try child.acquire(original);
+    defer child_pin.release();
+    try testing.expect(child_pin == pin);
+    try expectRead(child_pin, "cl");
+    try expectRead(pin, "on");
+    state.fds.closeAll();
+    try testing.expectEqual(@as(usize, 3), pin.refs.load(.acquire));
+    child.closeExec();
+    try testing.expectError(error.BadFileDescriptor, child.acquire(original));
+    try testing.expectEqual(@as(usize, 2), pin.refs.load(.acquire));
+    try expectRead(child_pin, "e");
+    try unlocked(&child.lock);
+}
+
+test "Linux nonblocking pipe full atomic writes partial writes and ring wrap" {
+    try setup();
+    defer teardown();
+    var descriptors: [2]u64 = undefined;
+    try state.fds.pipe(&descriptors, io.O.NONBLOCK | io.O.CLOEXEC);
+    const reader = try state.fds.acquire(descriptors[0]);
+    defer reader.release();
+    const writer = try state.fds.acquire(descriptors[1]);
+    defer writer.release();
+    try result(1, try state.fds.fcntl(descriptors[0], 1, 0));
+    try result(1, try state.fds.fcntl(descriptors[1], 1, 0));
+    var buffer: [io.PIPE_BUF + 1]u8 = @splat(0xa5);
+    try testing.expectError(error.WouldBlock, reader.read(buffer[0..1]));
+    try testing.expectEqual(@as(usize, 0), try reader.read(buffer[0..0]));
+    try testing.expectError(error.BadFileDescriptor, writer.read(buffer[0..1]));
+    try testing.expectError(error.BadFileDescriptor, reader.write("x"));
+    try testing.expectError(error.IllegalSeek, reader.seek(0, 0));
+    try testing.expectEqual(@as(usize, io.PIPE_BUF), try writer.write(buffer[0..io.PIPE_BUF]));
+    try testing.expectError(error.WouldBlock, writer.write("x"));
+    try testing.expectEqual(@as(usize, 1), try reader.read(buffer[0..1]));
+    try testing.expectEqual(@as(u8, 0xa5), buffer[0]);
+    // An atomic write must not consume the one free byte on failure.
+    try testing.expectError(error.WouldBlock, writer.write("xy"));
+    @memset(&buffer, 0x5a);
+    try testing.expectEqual(@as(usize, 1), try writer.write(&buffer));
+    try testing.expectEqual(@as(usize, io.PIPE_BUF), try reader.read(&buffer));
+    for (buffer[0 .. io.PIPE_BUF - 1]) |byte| try testing.expectEqual(@as(u8, 0xa5), byte);
+    try testing.expectEqual(@as(u8, 0x5a), buffer[io.PIPE_BUF - 1]);
+    try testing.expectError(error.WouldBlock, reader.read(buffer[0..1]));
+    try testing.expectEqual(@as(usize, 4), try writer.write("wrap"));
+    try expectRead(reader, "wrap");
+    try unlocked(&reader.lock);
+    try unlocked(&writer.lock);
+    try unlocked(&reader.backing.pipe_read.lock);
+    try testing.expect(arch.interrupts);
+}
+
+test "Linux pipe operation pins delay EOF and EPIPE after descriptor close" {
+    try setup();
+    defer teardown();
+    var descriptors: [2]u64 = undefined;
+    try state.fds.pipe(&descriptors, io.O.NONBLOCK);
+    const reader = try state.fds.acquire(descriptors[0]);
+    defer reader.release();
+    const writer = try state.fds.acquire(descriptors[1]);
+    var writer_owned = true;
+    defer if (writer_owned) writer.release();
+    const duplicate = try state.fds.dup(descriptors[1], 0, false);
+    try state.fds.close(descriptors[1]);
+    try state.fds.close(duplicate);
+    try testing.expectEqual(@as(usize, 1), writer.refs.load(.acquire));
+    var byte: [1]u8 = undefined;
+    try testing.expectError(error.WouldBlock, reader.read(&byte));
+    try testing.expectEqual(@as(usize, 1), try writer.write("x"));
+    writer.release();
+    writer_owned = false;
+    try expectRead(reader, "x");
+    try testing.expectEqual(@as(usize, 0), try reader.read(&byte));
+
+    var second: [2]u64 = undefined;
+    try state.fds.pipe(&second, io.O.NONBLOCK);
+    const read_pin = try state.fds.acquire(second[0]);
+    var read_owned = true;
+    defer if (read_owned) read_pin.release();
+    const write_pin = try state.fds.acquire(second[1]);
+    defer write_pin.release();
+    try state.fds.close(second[0]);
+    try state.fds.close(second[1]);
+    try testing.expectEqual(@as(usize, 1), try write_pin.write("y"));
+    try expectRead(read_pin, "y");
+    read_pin.release();
+    read_owned = false;
+    try testing.expectError(error.BrokenPipe, write_pin.write("z"));
+    try testing.expectEqual(@as(usize, 0), try write_pin.write(""));
+    try unlocked(&write_pin.backing.pipe_write.lock);
+}
+
+test "RAM files zero gaps including retained storage after truncate and append at EOF" {
+    try setup();
+    defer teardown();
+    const original = try state.fds.open("/tmp/data", io.O.CREAT | io.O.EXCL | io.O.RDWR, 0o1640);
+    const pin = try state.fds.acquire(original);
+    defer pin.release();
+    _ = try pin.write("secret");
+    _ = try pin.seek(10, 0);
+    _ = try pin.write("Z");
+    _ = try pin.seek(0, 0);
+    try expectRead(pin, "secret\x00\x00\x00\x00Z");
+    const before = try pin.stat();
+    try testing.expectEqual(@as(i64, 11), before.size);
+    try testing.expectEqual(@as(ubik.mode_t, ubik.S.IFREG | 0o640), before.mode);
+    try testing.expectError(error.FileExists, state.fds.open("/tmp/data", io.O.CREAT | io.O.EXCL | io.O.RDWR, 0));
+    const truncated = try state.fds.open("/tmp/data", io.O.RDWR | io.O.TRUNC, 0);
+    const trunc_pin = try state.fds.acquire(truncated);
+    defer trunc_pin.release();
+    try testing.expectEqual(@as(i64, 11), try pin.seek(0, 1));
+    try testing.expectEqual(@as(i64, 0), (try pin.stat()).size);
+    _ = try trunc_pin.seek(4, 0);
+    _ = try trunc_pin.write("T");
+    _ = try pin.seek(0, 0);
+    try expectRead(pin, "\x00\x00\x00\x00T");
+    const append_fd = try state.fds.open("/tmp/data", io.O.RDWR | io.O.APPEND, 0);
+    const append_pin = try state.fds.acquire(append_fd);
+    defer append_pin.release();
+    _ = try append_pin.seek(0, 0);
+    _ = try append_pin.write("A");
+    try testing.expectEqual(@as(i64, 6), try append_pin.seek(0, 1));
+    _ = try trunc_pin.write("B");
+    _ = try append_pin.seek(0, 0);
+    _ = try append_pin.write("C");
+    _ = try pin.seek(0, 0);
+    try expectRead(pin, "\x00\x00\x00\x00TBC");
+    try testing.expectEqual(before.ino, (try ramfs.statPath("/tmp/data")).ino);
+    _ = try pin.seek(ramfs.max_size, 0);
+    try testing.expectError(error.FileTooBig, pin.write("x"));
+    try testing.expectEqual(@as(i64, ramfs.max_size), try pin.seek(0, 1));
+    try testing.expectEqual(@as(i64, 7), (try pin.stat()).size);
+}
+
+test "RAM fixture reset refuses descriptors and operation pins without partial cleanup" {
+    try setup();
+    defer teardown();
+    const live = try state.fds.open("/tmp/live", io.O.CREAT | io.O.RDWR, 0o600);
+    const pin = try state.fds.acquire(live);
+    var owned = true;
+    defer if (owned) pin.release();
+    _ = try pin.write("kept");
+    const idle = try ramfs.open("/tmp/idle", true, false, 0o600);
+    const idle_ino = idle.ino;
+    idle.release();
+    try testing.expectError(error.Busy, ramfs.resetForTesting());
+    try testing.expectEqual(idle_ino, (try ramfs.statPath("/tmp/idle")).ino);
+    try state.fds.close(live);
+    try testing.expectError(error.Busy, ramfs.resetForTesting());
+    _ = try pin.seek(0, 0);
+    try expectRead(pin, "kept");
+    pin.release();
+    owned = false;
+    // Also close the fixture's console descriptors before resetting.
+    state.fds.closeAll();
+    try ramfs.resetForTesting();
+    try ramfs.resetForTesting();
+    try testing.expectError(error.FileNotFound, ramfs.open("/tmp/live", false, false, 0));
+    try testing.expectError(error.FileNotFound, ramfs.open("/tmp/idle", false, false, 0));
+}
+
+fn heapLive() usize {
+    return failing_allocator.allocated_bytes - failing_allocator.freed_bytes;
+}
+
+fn failAfter(successes: usize) void {
+    failing_allocator.fail_index = failing_allocator.alloc_index + successes;
+    failing_allocator.has_induced_failure = false;
+}
+
+fn allowAllocations() void {
+    failing_allocator.fail_index = std.math.maxInt(usize);
+}
+
+test "Linux open pipe and console allocation failures reclaim unpublished ownership" {
+    try setup();
+    defer teardown();
+    const slots = state.fds.slots;
+    const live = heapLive();
+    // OpenFile, RAM File, and owned basename must all precede publication.
+    for (0..3) |budget| {
+        {
+            failAfter(budget);
+            defer allowAllocations();
+            try testing.expectError(error.OutOfMemory, state.fds.open("/tmp/oom", io.O.CREAT | io.O.RDWR, 0o600));
+            try testing.expect(failing_allocator.has_induced_failure);
+        }
+        try testing.expectEqualDeep(slots, state.fds.slots);
+        try testing.expectEqual(live, heapLive());
+        try testing.expectError(error.FileNotFound, ramfs.open("/tmp/oom", false, false, 0));
+        try unlocked(&state.fds.lock);
+    }
+    for (0..3) |budget| {
+        var descriptors: [2]u64 = .{ 123, 456 };
+        {
+            failAfter(budget);
+            defer allowAllocations();
+            try testing.expectError(error.OutOfMemory, state.fds.pipe(&descriptors, io.O.NONBLOCK));
+            try testing.expect(failing_allocator.has_induced_failure);
+        }
+        try testing.expectEqual([2]u64{ 123, 456 }, descriptors);
+        try testing.expectEqualDeep(slots, state.fds.slots);
+        try testing.expectEqual(live, heapLive());
+        var console: io.Table = .{};
+        defer console.closeAll();
+        {
+            failAfter(budget);
+            defer allowAllocations();
+            try testing.expectError(error.OutOfMemory, console.initConsole());
+            try testing.expect(failing_allocator.has_induced_failure);
+        }
+        for (console.slots) |slot| try testing.expect(slot == null);
+        try testing.expectEqual(live, heapLive());
+        try unlocked(&console.lock);
+    }
+    const descriptor = try state.fds.open("/tmp/oom", io.O.CREAT | io.O.RDWR, 0o600);
+    const pin = try state.fds.acquire(descriptor);
+    defer pin.release();
+    try testing.expectEqual(@as(u64, 0x100000), pin.backing.ram.ino);
+}
+
+test "RAM growth OOM preserves data capacity size offset and locks" {
+    try setup();
+    defer teardown();
+    const descriptor = try state.fds.open("/tmp/growth", io.O.CREAT | io.O.RDWR, 0o600);
+    const pin = try state.fds.acquire(descriptor);
+    defer pin.release();
+    const bytes: [io.max_chunk]u8 = @splat(0xa5);
+    _ = try pin.write(&bytes);
+    const ram = pin.backing.ram;
+    const old_data = ram.data;
+    const live = heapLive();
+    {
+        failAfter(0);
+        defer allowAllocations();
+        try testing.expectError(error.OutOfMemory, pin.write("x"));
+        try testing.expect(failing_allocator.has_induced_failure);
+    }
+    try testing.expectEqual(live, heapLive());
+    try testing.expect(ram.data.ptr == old_data.ptr);
+    try testing.expectEqual(old_data.len, ram.data.len);
+    try testing.expectEqual(@as(i64, io.max_chunk), (try pin.stat()).size);
+    try testing.expectEqual(@as(i64, io.max_chunk), try pin.seek(0, 1));
+    _ = try pin.seek(0, 0);
+    try expectRead(pin, &bytes);
+    // Even an existing-file TRUNC open must allocate its description first.
+    {
+        failAfter(0);
+        defer allowAllocations();
+        try testing.expectError(error.OutOfMemory, state.fds.open("/tmp/growth", io.O.RDWR | io.O.TRUNC, 0));
+    }
+    try testing.expectEqual(@as(i64, io.max_chunk), (try pin.stat()).size);
+    try testing.expectEqual(@as(usize, 1), try pin.write("x"));
+    try testing.expectEqual(@as(i64, io.max_chunk + 1), (try pin.stat()).size);
+    try unlocked(&ram.lock);
+    try unlocked(&pin.lock);
+    try unlocked(&state.fds.lock);
+}
+
+test "Linux full descriptor table leaves pipe output and truncate target unchanged" {
+    try setup();
+    defer teardown();
+    const descriptor = try state.fds.open("/tmp/full", io.O.CREAT | io.O.RDWR, 0o600);
+    const pin = try state.fds.acquire(descriptor);
+    defer pin.release();
+    _ = try pin.write("keep");
+    // Leave only one slot: pipe must not publish just its read endpoint.
+    while (true) {
+        const duplicate = try state.fds.dup(descriptor, 0, false);
+        if (duplicate == io.max_open - 2) break;
+    }
+    var descriptors: [2]u64 = .{ 123, 456 };
+    const slots = state.fds.slots;
+    const live = heapLive();
+    try testing.expectError(error.NoDescriptors, state.fds.pipe(&descriptors, io.O.NONBLOCK));
+    try testing.expectEqual([2]u64{ 123, 456 }, descriptors);
+    try testing.expectEqualDeep(slots, state.fds.slots);
+    try testing.expectEqual(live, heapLive());
+    _ = try state.fds.dup(descriptor, 0, false);
+    try testing.expectError(error.NoDescriptors, state.fds.open("/tmp/full", io.O.RDWR | io.O.TRUNC, 0));
+    try testing.expectEqual(live, heapLive());
+    try testing.expectError(error.NoDescriptors, state.fds.dup(descriptor, 0, false));
+    _ = try pin.seek(0, 0);
+    try expectRead(pin, "keep");
+    try unlocked(&state.fds.lock);
 }

@@ -53,13 +53,27 @@ pub const Process = struct {
 
     exited: std.atomic.Value(bool),
     exit_status: i32,
+    exec_epoch: std.atomic.Value(usize) = .init(0),
     linux_state: ?*@import("linux/state.zig").State = null,
+    // Only forkLinux transfers ownership to the orphan reaper when parent is null.
+    linux_fork_child: bool = false,
+    orphan_next: ?*Process = null,
 
     var next_pid = std.atomic.Value(ubik.pid_t).init(0);
 
     /// Null creates an owned space (or forks parent). The only borrowed space
     /// accepted is the immortal kernel space; arbitrary sharing needs refcounts.
     pub fn init(parent: ?*Process, addr_space: ?*vmm.AddressSpace) !*Process {
+        return initWithPolicy(parent, addr_space, false);
+    }
+
+    /// Fork only a single-threaded Linux process; no shared-space/CLONE_THREAD mode.
+    /// The caller owns the published child until it installs and enqueues a thread.
+    pub fn forkLinux(parent: *Process) !*Process {
+        return initWithPolicy(parent, null, true);
+    }
+
+    fn initWithPolicy(parent: ?*Process, addr_space: ?*vmm.AddressSpace, allow_linux_parent: bool) !*Process {
         const old = lockLifecycle();
         defer unlockLifecycle(old);
         if (addr_space != null and (parent != null or addr_space.? != vmm.kaddr_space))
@@ -69,7 +83,10 @@ pub const Process = struct {
             p.fds_lock.lock();
             const has_descriptors = !p.fds.isEmpty();
             p.fds_lock.unlock();
-            if (p.cwd != null or has_descriptors or p.linux_state != null) return error.UnsupportedInheritance;
+            if (p.cwd != null or has_descriptors or (!allow_linux_parent and p.linux_state != null))
+                return error.UnsupportedInheritance;
+            if (allow_linux_parent and (p.linux_state == null or p.threads.items.len != 1))
+                return error.UnsupportedInheritance;
         }
         const process = try root.allocator.create(Process);
         errdefer root.allocator.destroy(process);
@@ -79,7 +96,15 @@ pub const Process = struct {
             try p.children.ensureUnusedCapacity(root.allocator, 1);
             try p.child_events.ensureUnusedCapacity(root.allocator, 1);
         }
+        // State.forkCopy locks signals and descriptors, but not memory_lock: the
+        // address-space snapshot and brk/mmap bookkeeping must be one transaction.
+        const parent_state = if (parent) |p| p.linux_state else null;
+        if (parent_state) |state| state.memory_lock.lock();
+        defer if (parent_state) |state| state.memory_lock.unlock();
         const space = if (parent) |p| try p.addr_space.fork() else addr_space orelse try vmm.AddressSpace.init();
+        errdefer if (space != vmm.kaddr_space) space.deinit();
+        const child_state = if (parent_state) |state| try state.forkCopy(root.allocator) else null;
+        // All fallible work precedes publication of either the process or state.
         process.* = .{
             .id = next_pid.fetchAdd(1, .monotonic),
             .name = if (parent) |p| p.name else @splat(0),
@@ -99,6 +124,8 @@ pub const Process = struct {
             .fds = .{},
             .exited = .init(false),
             .exit_status = 0,
+            .linux_state = child_state,
+            .linux_fork_child = allow_linux_parent,
         };
         if (parent) |p| {
             p.children.appendAssumeCapacity(process);
@@ -116,12 +143,18 @@ pub const Process = struct {
     }
 
     /// Never kills threads. Even blocked and not-yet-enqueued threads are Busy.
-    /// Children are orphaned, not destroyed; their explicit owner must reap them.
+    /// Linux fork children transfer to the orphan reaper; other children retain
+    /// their explicit kernel owner.
     pub fn deinit(self: *Process) !void {
         const old = arch.toggleInterrupts(false);
         defer _ = arch.toggleInterrupts(old);
         const lifecycle_old = lockLifecycle();
         defer unlockLifecycle(lifecycle_old);
+        return self.deinitLocked();
+    }
+
+    // lifecycle_lock held; the caller owns this process or its orphan queue entry.
+    fn deinitLocked(self: *Process) !void {
         self.event.lock.lock();
         var event_locked = true;
         defer if (event_locked) self.event.lock.unlock();
@@ -134,6 +167,7 @@ pub const Process = struct {
             removePointer(*Process, &parent.children, self);
             removePointer(*Event, &parent.child_events, &self.event);
         }
+        self.orphanLinuxChildren();
         for (self.children.items) |child| child.parent = null;
         removePointer(*Process, &processes, self);
         if (self.addr_space != vmm.kaddr_space) self.addr_space.deinit();
@@ -141,12 +175,32 @@ pub const Process = struct {
         self.children.deinit(root.allocator);
         self.child_events.deinit(root.allocator);
         self.fds.clear();
-        if (self.linux_state) |state| root.allocator.destroy(state);
+        if (self.linux_state) |state| {
+            state.deinit(root.allocator);
+            root.allocator.destroy(state);
+        }
         // Unlock the embedded event before releasing its backing allocation.
         self.event.lock.unlock();
         event_locked = false;
         root.allocator.destroy(self);
         return;
+    }
+
+    // lifecycle_lock held. Remove the parent's event borrows before queueing
+    // completed children; live children queue themselves after CR3 retirement.
+    fn orphanLinuxChildren(self: *Process) void {
+        var i: usize = 0;
+        while (i < self.children.items.len) {
+            const child = self.children.items[i];
+            if (!child.linux_fork_child) {
+                i += 1;
+                continue;
+            }
+            _ = self.children.orderedRemove(i);
+            removePointer(*Event, &self.child_events, &child.event);
+            child.parent = null;
+            if (child.exited.load(.acquire)) queueOrphan(child);
+        }
     }
 };
 
@@ -250,6 +304,36 @@ pub const Thread = struct {
         return thread;
     }
 
+    /// Snapshot the calling Linux thread's syscall frame and live FPU state.
+    /// child_process must be the exclusively owned result of Process.forkLinux.
+    pub fn forkUser(parent_thread: *Thread, ctx: *const arch.Context, child_process: *Process) !*Thread {
+        const old = lockLifecycle();
+        defer unlockLifecycle(old);
+        const parent = parent_thread.process;
+        if (smp.thisCpu().current_thread != parent_thread or parent.linux_state == null or
+            parent.threads.items.len != 1 or parent.threads.items[0] != parent_thread or
+            parent.exited.load(.acquire) or parent_thread.dying or
+            child_process.parent != parent or child_process.linux_state == null or
+            child_process.addr_space == parent.addr_space or child_process.addr_space == vmm.kaddr_space or
+            child_process.threads.items.len != 0 or parent_thread.user_stack_length == 0)
+            return error.InvalidProcess;
+        if (ctx.cs != (gdt.user_code | 3) or ctx.ss != (gdt.user_data | 3))
+            return error.InvalidContext;
+        const thread = try allocate(child_process, parent_thread.tickets);
+        errdefer thread.destroyStorage();
+        try child_process.threads.ensureUnusedCapacity(root.allocator, 1);
+        thread.ctx = ctx.*;
+        thread.ctx.rax = 0;
+        thread.fs_base = arch.rdmsr(.fs_base);
+        arch.cpu.fpuSave(thread.fpu_storage);
+        // These mappings already belong to the child's private cloned space.
+        // Transfer stack cleanup responsibility only after the last failure point.
+        thread.user_stack_base = parent_thread.user_stack_base;
+        thread.user_stack_length = parent_thread.user_stack_length;
+        child_process.threads.appendAssumeCapacity(thread);
+        return thread;
+    }
+
     // lifecycle_lock held; the caller owns the unpublished allocation on success.
     fn allocate(process: *Process, tickets: usize) !*Thread {
         if (process.exited.load(.acquire)) return error.ProcessExited;
@@ -334,9 +418,12 @@ pub const Thread = struct {
             process.fds_lock.lock();
             process.fds.clear();
             process.fds_lock.unlock();
+            if (process.linux_state) |state| state.fds.closeAll();
+            process.orphanLinuxChildren();
             process.exit_status = status;
             process.exited.store(true, .release);
             process.event.trigger(false);
+            if (process.linux_fork_child and process.parent == null) queueOrphan(process);
         }
     }
 };
@@ -348,6 +435,33 @@ var reserved_tickets: usize = 0;
 // Lifecycle lists are not protected by sched_lock. Never acquire this lock
 // while holding sched_lock; waiters must service synchronous VMM shootdowns.
 var lifecycle_lock: SpinLock = .{};
+// Intrusive, allocation-free queue of completed Linux orphans, lifecycle-locked.
+var orphan_processes: ?*Process = null;
+
+fn queueOrphan(process: *Process) void {
+    std.debug.assert(process.linux_fork_child and process.parent == null);
+    std.debug.assert(process.exited.load(.acquire) and process.threads.items.len == 0);
+    process.orphan_next = orphan_processes;
+    orphan_processes = process;
+}
+
+// Called on the scheduler's IST stack. Only fully retired processes enter this
+// queue; no active CR3 or thread stack can be freed here. An event borrow defers
+// destruction until a later scheduler pass rather than waiting for its holder.
+fn reapOrphans() void {
+    const old = lockLifecycle();
+    defer unlockLifecycle(old);
+    var pending = orphan_processes;
+    orphan_processes = null;
+    while (pending) |process| {
+        pending = process.orphan_next;
+        process.orphan_next = null;
+        process.deinitLocked() catch |err| switch (err) {
+            error.Busy => queueOrphan(process),
+            else => unreachable,
+        };
+    }
+}
 
 fn lockLifecycle() bool {
     const old = arch.toggleInterrupts(false);
@@ -401,6 +515,99 @@ pub inline fn currentThread() *Thread {
 
 pub inline fn currentProcess() *Process {
     return currentThread().process;
+}
+
+/// Snapshot the ID while reparenting and parent destruction are excluded.
+pub fn currentParentId() ubik.pid_t {
+    const old = lockLifecycle();
+    defer unlockLifecycle(old);
+    return if (currentProcess().parent) |parent| parent.id else 1;
+}
+
+/// Consume an exclusively owned createLinux result on success, leaving the
+/// current PID, family, and kernel/PF/FPU allocations intact. On error the caller
+/// still owns replacement. The syscall caller must install the returned user
+/// frame; current.ctx may describe a suspended kernel continuation until saved.
+/// Only single-threaded Linux exec is supported; replacement must never be queued.
+pub fn installLinuxExec(replacement: *Process) !arch.Context {
+    const interrupt_state = arch.toggleInterrupts(false);
+    defer _ = arch.toggleInterrupts(interrupt_state);
+    const context = blk: {
+        const old = lockLifecycle();
+        defer unlockLifecycle(old);
+        const current = smp.thisCpu().current_thread orelse return error.InvalidProcess;
+        const process = current.process;
+        if (process == replacement or process == kernel_process or
+            process.exited.load(.acquire) or replacement.exited.load(.acquire) or
+            process.threads.items.len != 1 or process.threads.items[0] != current or
+            current.user_stack_length == 0 or replacement.threads.items.len != 1 or replacement.parent != null or
+            replacement.children.items.len != 0 or replacement.cwd != null or process.cwd != null or
+            replacement.addr_space == vmm.kaddr_space or replacement.addr_space == process.addr_space)
+            return error.InvalidProcess;
+        const old_state = process.linux_state orelse return error.InvalidProcess;
+        const new_state = replacement.linux_state orelse return error.InvalidProcess;
+        if (old_state == new_state) return error.InvalidProcess;
+        process.fds_lock.lock();
+        const native_fds_empty = process.fds.isEmpty();
+        process.fds_lock.unlock();
+        replacement.fds_lock.lock();
+        const replacement_fds_empty = replacement.fds.isEmpty();
+        replacement.fds_lock.unlock();
+        if (!native_fds_empty or !replacement_fds_empty) return error.UnsupportedResources;
+
+        const thread = replacement.threads.items[0];
+        if (thread.ctx.cs != (gdt.user_code | 3) or thread.ctx.ss != (gdt.user_data | 3) or
+            thread.user_stack_length == 0 or thread.cr3 != replacement.addr_space.cr3())
+            return error.InvalidContext;
+        replacement.event.lock.lock();
+        const has_observers = replacement.event.waiter_count != 0 or replacement.event.listener_count != 0;
+        replacement.event.lock.unlock();
+        if (has_observers) return error.Busy;
+        sched_lock.lock();
+        if (current.dying or current.waiting_event or thread.started or thread.enqueued or
+            thread.waiting_event or thread.dying or !thread.lock.tryLock())
+        {
+            sched_lock.unlock();
+            return error.Busy;
+        }
+        sched_lock.unlock();
+        defer thread.lock.unlock();
+
+        // No fallible work remains. Table releases happen outside descriptor
+        // locks, allowing pipe close to wake waiters through event -> sched_lock.
+        new_state.fds.closeAll();
+        old_state.fds.cloneInto(&new_state.fds);
+        new_state.fds.closeExec();
+        old_state.signal_lock.lock();
+        new_state.signal_mask = old_state.signal_mask;
+        for (&new_state.actions, old_state.actions) |*action, previous| {
+            action.* = if (previous.handler == 1) previous else .{};
+        }
+        old_state.signal_lock.unlock();
+        new_state.clear_child_tid = 0;
+
+        const user_context = thread.ctx;
+        std.mem.swap(*vmm.AddressSpace, &process.addr_space, &replacement.addr_space);
+        std.mem.swap(@TypeOf(process.linux_state), &process.linux_state, &replacement.linux_state);
+        std.mem.swap(usize, &process.mmap_anon_base, &replacement.mmap_anon_base);
+        std.mem.swap(usize, &process.thread_stack_top, &replacement.thread_stack_top);
+        current.user_stack_base = thread.user_stack_base;
+        current.user_stack_length = thread.user_stack_length;
+        // The replacement thread now points at the old space, not its stack.
+        thread.user_stack_length = 0;
+        current.cr3 = process.addr_space.cr3();
+        current.fs_base = 0;
+        arch.wrmsr(.fs_base, 0);
+        vmm.switchPageTable(current.cr3);
+        arch.cpu.fpuRestore(thread.fpu_storage);
+        _ = process.exec_epoch.fetchAdd(1, .release);
+        break :blk user_context;
+    };
+    // Both destructors acquire lifecycle_lock themselves. Exclusive ownership,
+    // the checks above, and transferred stack ownership make failure impossible.
+    replacement.threads.items[0].deinit() catch unreachable;
+    replacement.deinit() catch unreachable;
+    return context;
 }
 
 fn nextThread() ?*Thread {
@@ -513,6 +720,7 @@ pub fn exit(status: i32) noreturn {
 
 fn schedHandler(ctx: *arch.Context) callconv(.{ .x86_64_sysv = .{} }) void {
     apic.timerStop();
+    reapOrphans();
 
     const cpu = smp.thisCpu();
 
