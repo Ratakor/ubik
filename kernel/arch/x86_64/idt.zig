@@ -126,6 +126,7 @@ pub fn init() void {
         idt.entries[vector] = IDT.Entry.init(@intFromPtr(handler), 0);
     }
 
+    setIST(2, 4); // NMI must not touch the interrupted (possibly user) RSP.
     setIST(page_fault_vector, 2); // page fault uses IST 2
     panic_ipi_vector = allocVector();
     idt.entries[panic_ipi_vector] = IDT.Entry.init(@intFromPtr(&panicHandler), 0);
@@ -257,21 +258,14 @@ fn makeHandler(comptime vector: u8) *const fn () callconv(.naked) void {
     }.handler;
 }
 
-inline fn swapgs() void {
-    // if (cs != gdt.kernel_code) -> swapgs
-    asm volatile (
-        \\cmpq %[kcode], 0x18(%rsp)
-        \\je 1f
-        \\swapgs
-        \\1:
-        :
-        : [kcode] "i" (gdt.kernel_code),
-    );
+comptime {
+    std.debug.assert(@sizeOf(Context) == 192);
+    std.debug.assert(@offsetOf(Context, "vector") == 0x88);
+    std.debug.assert(@offsetOf(Context, "error_code") == 0x90);
+    std.debug.assert(@offsetOf(Context, "cs") == 0xa0);
 }
 
 export fn commonStub() callconv(.naked) void {
-    swapgs();
-
     asm volatile (
         \\push %r15
         \\push %r14
@@ -288,21 +282,70 @@ export fn commonStub() callconv(.naked) void {
         \\push %rcx
         \\push %rbx
         \\push %rax
+        \\xor %eax, %eax
         \\mov %es, %ax
         \\push %rax
         \\mov %ds, %ax
         \\push %rax
     );
 
+    // All GPRs are saved before RDMSR. NMI may see kernel CS with user GS on
+    // either side of SYSCALL/IRET's SWAPGS; ordinary IRQs still use saved CS.
+    // IST4 has a fixed top: NMI handlers must not schedule, enable IRQs, or fault
+    // through an exception IRET that could unblock a recursively delivered NMI.
     asm volatile (
+        \\xor %eax, %eax
+        \\cmpq $2, 0x88(%rsp)
+        \\jne 1f
+        \\mov $0xc0000101, %ecx
+        \\rdmsr
+        \\test %edx, %edx
+        \\js 2f
+        \\jmp 3f
+        \\1:
+        \\cmpq %[kcode], 0xa0(%rsp)
+        \\je 2f
+        \\3:
+        \\swapgs
+        \\mov $1, %eax
+        \\jmp 4f
+        \\2:
+        \\xor %eax, %eax
+        \\4:
+        // The private decision lives below Context, never in per-CPU scratch.
+        \\mov %rsp, %rbx
+        \\push %rax
+        \\and $-16, %rsp
         \\cld
-        \\mov 0x88(%rsp), %rdi
-        \\imul $8, %rdi
-        \\add %rdi, %rax
-        \\mov %rsp, %rdi
-        \\call *(%rax)
+        :
+        : [kcode] "i" (gdt.kernel_code),
+    );
+
+    asm volatile (
+        \\mov 0x88(%rbx), %rcx
+        \\mov %rbx, %rdi
+        \\call *(%rax,%rcx,8)
         :
         : [_] "{rax}" (&isr),
+    );
+
+    // Once the handler has consumed vector/error, reuse error for the return
+    // decision so it survives restoring every GPR. Normal returns honor CS edits.
+    asm volatile (
+        \\cli
+        \\mov %rbx, %rsp
+        \\xor %eax, %eax
+        \\cmpq $2, 0x88(%rsp)
+        \\jne 1f
+        \\mov -8(%rsp), %rax
+        \\jmp 2f
+        \\1:
+        \\cmpq %[kcode], 0xa0(%rsp)
+        \\setne %al
+        \\2:
+        \\mov %rax, 0x90(%rsp)
+        :
+        : [kcode] "i" (gdt.kernel_code),
     );
 
     asm volatile (
@@ -327,10 +370,11 @@ export fn commonStub() callconv(.naked) void {
         \\pop %r15
     );
 
-    swapgs();
-
-    // restore stack and return from interrupt
     asm volatile (
+        \\cmpq $0, 8(%rsp)
+        \\je 1f
+        \\swapgs
+        \\1:
         \\add $16, %rsp
         \\iretq
     );

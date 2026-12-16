@@ -65,7 +65,7 @@ fn add(a: u64, b: u64) LoadError!u64 {
     return std.math.add(u64, a, b) catch error.InvalidElf;
 }
 
-fn validateProgram(ph: Program, image_len: usize) LoadError!void {
+fn validateProgram(ph: Program, image_len: usize, linux: bool) LoadError!void {
     if (ph.kind == 0) return; // PT_NULL fields have no meaning.
     if (try add(ph.offset, ph.filesz) > image_len) return error.InvalidElf;
     _ = try add(ph.vaddr, ph.memsz);
@@ -90,8 +90,14 @@ fn validateProgram(ph: Program, image_len: usize) LoadError!void {
         0x6474e551 => { // Stack policy belongs to the caller; executable stacks do not.
             if (ph.flags & 1 != 0) return error.UnsupportedElf;
         },
-        // Includes PT_DYNAMIC, PT_INTERP, PT_TLS and PT_GNU_RELRO (no relocation,
-        // interpreter, TLS setup or post-relocation permission changes here).
+        0x6474e553 => { // GNU property metadata in the pinned baseline-x86 userland.
+            if (!linux) return error.UnsupportedElf;
+        },
+        7, 0x6474e552 => { // Static libc reads PT_TLS; RELRO is metadata here.
+            if (!linux or ph.filesz > ph.memsz or ph.vaddr >= user_end or
+                try add(ph.vaddr, ph.memsz) > user_end) return error.UnsupportedElf;
+        },
+        // Dynamic relocation and interpreters are deliberately unsupported.
         else => return error.UnsupportedElf,
     }
 }
@@ -103,6 +109,15 @@ fn validateProgram(ph: Program, image_len: usize) LoadError!void {
 /// capacity in the caller's address space until its eventual destruction.
 /// No address-space creation, activation or destruction is performed here.
 pub fn load(image: []const u8, addr_space: *vmm.AddressSpace) !AuxVal {
+    return loadImage(image, addr_space, false);
+}
+
+/// Static ET_EXEC only. Libc initializes TLS from its mapped program headers.
+pub fn loadLinux(image: []const u8, addr_space: *vmm.AddressSpace) !AuxVal {
+    return loadImage(image, addr_space, true);
+}
+
+fn loadImage(image: []const u8, addr_space: *vmm.AddressSpace, linux: bool) !AuxVal {
     if (image.len < 64 or !std.mem.eql(u8, image[0..4], "\x7fELF")) return error.InvalidElf;
     if (image[4] != 2 or image[5] != 1 or image[6] != 1 or
         integer(u16, image, 16) != 2 or integer(u16, image, 18) != 62) return error.UnsupportedElf;
@@ -121,7 +136,15 @@ pub fn load(image: []const u8, addr_space: *vmm.AddressSpace) !AuxVal {
 
     for (0..phnum) |i| {
         const ph = program(image, @intCast(phoff), i);
-        try validateProgram(ph, image.len);
+        try validateProgram(ph, image.len, linux);
+        if (linux and (ph.kind == 7 or ph.kind == 0x6474e552)) {
+            const contained = for (0..phnum) |j| {
+                const loaded = program(image, @intCast(phoff), j);
+                if (loaded.kind == 1 and ph.vaddr >= loaded.vaddr and
+                    try add(ph.vaddr, ph.memsz) <= try add(loaded.vaddr, loaded.memsz)) break true;
+            } else false;
+            if (!contained) return error.InvalidElf;
+        }
         if (ph.kind == 6) {
             if (explicit_phdr != null) return error.InvalidElf;
             explicit_phdr = ph;

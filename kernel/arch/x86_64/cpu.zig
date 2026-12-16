@@ -12,6 +12,9 @@ const log = std.log.scoped(.cpu);
 
 pub const CpuLocal = extern struct {
     this: *CpuLocal,
+    // Fixed GS-relative entry ABI; keep these ahead of scheduler-owned fields.
+    syscall_kernel_rsp: u64,
+    syscall_user_rsp: u64,
 
     id: usize,
     current_thread: ?*sched.Thread,
@@ -35,10 +38,9 @@ pub const CpuLocal = extern struct {
         self.current_thread = null;
 
         gdt.reload();
-        idt.reload();
+
         // An absent I/O bitmap denies every port to ring 3 (IOPL remains zero).
         self.tss.iopb = @sizeOf(gdt.TSS);
-        gdt.loadTSS(&self.tss);
 
         vmm.switchPageTable(vmm.kaddr_space.cr3());
 
@@ -49,6 +51,8 @@ pub const CpuLocal = extern struct {
         const common_int_stack_phys = pmm.alloc(stack_pages, true) orelse unreachable;
         const common_int_stack = common_int_stack_phys + stack_size + vmm.hhdm_offset;
         self.interrupt_stack = common_int_stack;
+        self.syscall_kernel_rsp = self.interrupt_stack;
+        self.syscall_user_rsp = 0;
         self.tss.rsp0 = self.interrupt_stack;
         // Keep all entry stacks valid before selection and during outgoing reclaim.
         self.tss.ist2 = self.interrupt_stack;
@@ -58,7 +62,14 @@ pub const CpuLocal = extern struct {
         const sched_stack = sched_stack_phys + stack_size + vmm.hhdm_offset;
         self.tss.ist1 = sched_stack;
 
+        const nmi_stack_phys = pmm.alloc(stack_pages, true) orelse unreachable;
+        self.tss.ist4 = nmi_stack_phys + stack_size + vmm.hhdm_offset;
+        // Publish the TSS/IDT only after every configured IST has backing.
+        gdt.loadTSS(&self.tss);
+        idt.reload();
+
         initFeatures(is_bsp);
+        @import("syscall.zig").init();
         self.setCpuInfo();
         apic.init(); // smp safe
     }
@@ -108,6 +119,8 @@ pub const CpuLocal = extern struct {
     comptime {
         const cpu: *CpuLocal = @ptrFromInt(0xdead69420);
         std.debug.assert(@intFromPtr(cpu) == @intFromPtr(&cpu.this));
+        std.debug.assert(@offsetOf(CpuLocal, "syscall_kernel_rsp") == 8);
+        std.debug.assert(@offsetOf(CpuLocal, "syscall_user_rsp") == 16);
     }
 };
 
@@ -286,6 +299,8 @@ fn initFeatures(is_bsp: bool) void {
 
     // enable SSE/SSE2
     var cr4: u64 = x86.readRegister("cr4");
+    // Paranoid NMI entry distinguishes lower-half user GS from kernel GS.
+    cr4 &= ~@backingInt(CR4.fsgsbase);
     cr4 |= @backingInt(CR4.osfxsr);
     cr4 |= @backingInt(CR4.osxmmexcpt);
     x86.writeRegister("cr4", cr4);

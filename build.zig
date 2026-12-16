@@ -5,7 +5,7 @@ fn concat(b: *std.Build, slices: []const []const u8) []u8 {
     return std.mem.concat(b.allocator, u8, slices) catch @panic("OOM");
 }
 
-fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimize: std.builtin.OptimizeMode, strip: bool, serial_logging: bool) *std.Build.Step.Compile {
+fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimize: std.builtin.OptimizeMode, strip: bool, serial_logging: bool, linux_test: bool) *std.Build.Step.Compile {
     var target_query: std.Target.Query = .{
         .cpu_arch = arch,
         .os_tag = .freestanding,
@@ -49,7 +49,7 @@ fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimi
         .stack_check = false,
     });
     const kernel = b.addExecutable(.{
-        .name = if (serial_logging) "kernel-boot.elf" else if (self_test) "kernel-self-test.elf" else "kernel.elf",
+        .name = if (linux_test) "kernel-linux.elf" else if (serial_logging) "kernel-boot.elf" else if (self_test) "kernel-self-test.elf" else "kernel.elf",
         .root_module = root_module,
         // The interrupt stubs use LLVM inline-assembly constraints.
         .use_llvm = true,
@@ -57,6 +57,7 @@ fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimi
     const options = b.addOptions();
     options.addOption(bool, "self_test", self_test);
     options.addOption(bool, "serial_logging", serial_logging);
+    options.addOption(bool, "linux_test", linux_test);
     kernel.root_module.addOptions("build_options", options);
     kernel.root_module.addImport("limine", limine);
     kernel.root_module.addImport("ubik", ubik);
@@ -88,6 +89,41 @@ fn buildUserProgram(b: *std.Build) *std.Build.Step.Compile {
     program.root_module.addAssemblyFile(b.path("user/init.S"));
     program.setLinkerScript(b.path("user/linker.ld"));
     program.bundle_compiler_rt = false;
+    return program;
+}
+
+fn buildLinuxProbe(b: *std.Build) *std.Build.Step.Compile {
+    const program = b.addExecutable(.{
+        .name = "linux-probe",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .freestanding, .abi = .none }),
+            .optimize = .small,
+            .pic = false,
+            .red_zone = false,
+            .stack_check = false,
+        }),
+    });
+    program.root_module.addAssemblyFile(b.path("user/linux/probe.S"));
+    program.setLinkerScript(b.path("user/linker.ld"));
+    program.bundle_compiler_rt = false;
+    return program;
+}
+
+fn buildLinuxHello(b: *std.Build) *std.Build.Step.Compile {
+    const program = b.addExecutable(.{
+        .name = "linux-hello",
+        .use_llvm = true,
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl }),
+            .optimize = .small,
+            .pic = false,
+            .link_libc = true,
+        }),
+    });
+    program.pie = false;
+    program.root_module.addCSourceFile(.{ .file = b.path("user/linux/hello.c"), .flags = &.{"-std=c11"} });
     return program;
 }
 
@@ -158,7 +194,7 @@ fn findModules(b: *std.Build) []const u8 {
     return std.mem.join(b.allocator, " ", modules.items) catch @panic("OOM");
 }
 
-fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Compile) *std.Build.Step.Run {
+fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Compile, linux_image: bool) *std.Build.Step.Run {
     const image_dir = b.fmt(".zig-cache/image_root-{s}/", .{kernel.name});
 
     // zig fmt: off
@@ -172,6 +208,13 @@ fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Com
             "cp -R base/. ", image_dir, "archive_root/ && ",
             "mkdir -p ", image_dir, "archive_root/bin && ",
             "cp \"$2\" ", image_dir, "archive_root/bin/init && ",
+            if (linux_image) concat(b, &.{
+                "cp \"$3\" ", image_dir, "archive_root/bin/linux-probe && ",
+                "cp \"$4\" ", image_dir, "archive_root/bin/linux-hello && ",
+                "cp \"$5/bash\" ", image_dir, "archive_root/bin/bash && ",
+                "mkdir -p ", image_dir, "archive_root/share/bash && ",
+                "cp \"$5/COPYING\" \"$5/provenance.json\" ", image_dir, "archive_root/share/bash/ && ",
+            }) else "",
             "tar --format=ustar -cf ", image_dir, "base.tar -C ", image_dir, "archive_root . && ",
             "rm -rf ", image_dir, "archive_root && ",
             "cp \"$1\" ", image_dir, "kernel.elf && ",
@@ -196,6 +239,13 @@ fn buildImage(b: *std.Build, image_name: []const u8, kernel: *std.Build.Step.Com
     const command = b.addSystemCommand(image_params);
     command.addFileArg(kernel.getEmittedBin());
     command.addFileArg(buildUserProgram(b).getEmittedBin());
+    if (linux_image) {
+        command.addFileArg(buildLinuxProbe(b).getEmittedBin());
+        command.addFileArg(buildLinuxHello(b).getEmittedBin());
+        const userland = b.addSystemCommand(&.{"python3"});
+        userland.addFileArg(b.path("tools/linux_userland.py"));
+        command.addDirectoryArg(userland.addOutputDirectoryArg("linux-userland"));
+    }
     return command;
 }
 
@@ -233,7 +283,7 @@ fn buildHostTests(b: *std.Build) void {
         .optimize = .debug,
         .omit_frame_pointer = false,
     });
-    const Suite = enum { lock, vmm, io, elf, syscall, tar, initramfs, thread, fd, user_memory, linux_stack };
+    const Suite = enum { lock, vmm, io, elf, syscall, tar, initramfs, thread, fd, user_memory, linux_stack, linux };
     for (std.enums.values(Suite)) |suite| {
         const harness = b.createModule(.{
             .root_source_file = b.path("kernel/tests.zig"),
@@ -274,13 +324,13 @@ pub fn build(b: *std.Build) void {
         .debug, .safe => false,
         .fast, .small => true,
     };
-    const kernel = buildKernel(b, false, cpu_arch, optimize, strip, false);
+    const kernel = buildKernel(b, false, cpu_arch, optimize, strip, false, false);
     b.installArtifact(kernel);
     buildHostTests(b);
 
-    const test_kernel = buildKernel(b, true, .x86_64, optimize, strip, false);
+    const test_kernel = buildKernel(b, true, .x86_64, optimize, strip, false, false);
     const test_image = "ubik-self-test-x86_64.iso";
-    const test_image_cmd = buildImage(b, test_image, test_kernel);
+    const test_image_cmd = buildImage(b, test_image, test_kernel, false);
     const test_run = b.addSystemCommand(&.{ "python3", "tests/kernel.py", test_image });
     test_run.step.dependOn(&test_image_cmd.step);
     b.step("test-kernel", "Run bounded QEMU kernel self-tests (1/4 CPUs, FXSAVE/XSAVE)").dependOn(&test_run.step);
@@ -288,16 +338,23 @@ pub fn build(b: *std.Build) void {
     const arch = @tagName(kernel.root_module.resolved_target.?.result.cpu.arch);
     const image_name = concat(b, &[_][]const u8{ "ubik-", arch, ".iso" });
     const image_step = b.step("image", "Build the image");
-    const image_cmd = buildImage(b, image_name, kernel);
+    const image_cmd = buildImage(b, image_name, kernel, false);
     image_cmd.step.dependOn(b.getInstallStep());
     image_step.dependOn(&image_cmd.step);
     // Exercise the normal entry path with observable logs, including safe builds.
-    const boot_kernel = buildKernel(b, false, cpu_arch, optimize, strip, true);
+    const boot_kernel = buildKernel(b, false, cpu_arch, optimize, strip, true, false);
     const boot_image = b.fmt("ubik-boot-{s}.iso", .{arch});
-    const boot_image_cmd = buildImage(b, boot_image, boot_kernel);
+    const boot_image_cmd = buildImage(b, boot_image, boot_kernel, false);
     const boot_run = b.addSystemCommand(&.{ "python3", "tests/boot.py", boot_image });
     boot_run.step.dependOn(&boot_image_cmd.step);
     b.step("test-boot", "Boot the production image and verify archive-backed init").dependOn(&boot_run.step);
+
+    const linux_kernel = buildKernel(b, true, .x86_64, optimize, strip, false, true);
+    const linux_image = "ubik-linux-x86_64.iso";
+    const linux_image_cmd = buildImage(b, linux_image, linux_kernel, true);
+    const linux_run = b.addSystemCommand(&.{ "python3", "tests/linux.py", linux_image });
+    linux_run.step.dependOn(&linux_image_cmd.step);
+    b.step("test-linux", "Run Linux syscall and static musl/Bash guest milestones").dependOn(&linux_run.step);
 
     const run_step = b.step("run", "Run the image with qemu");
     const nodisplay = b.option(bool, "nodisplay", "Disable display for qemu") orelse false;

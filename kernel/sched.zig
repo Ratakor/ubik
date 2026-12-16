@@ -53,6 +53,7 @@ pub const Process = struct {
 
     exited: std.atomic.Value(bool),
     exit_status: i32,
+    linux_state: ?*@import("linux/state.zig").State = null,
 
     var next_pid = std.atomic.Value(ubik.pid_t).init(0);
 
@@ -68,7 +69,7 @@ pub const Process = struct {
             p.fds_lock.lock();
             const has_descriptors = !p.fds.isEmpty();
             p.fds_lock.unlock();
-            if (p.cwd != null or has_descriptors) return error.UnsupportedInheritance;
+            if (p.cwd != null or has_descriptors or p.linux_state != null) return error.UnsupportedInheritance;
         }
         const process = try root.allocator.create(Process);
         errdefer root.allocator.destroy(process);
@@ -140,6 +141,7 @@ pub const Process = struct {
         self.children.deinit(root.allocator);
         self.child_events.deinit(root.allocator);
         self.fds.clear();
+        if (self.linux_state) |state| root.allocator.destroy(state);
         // Unlock the embedded event before releasing its backing allocation.
         self.event.lock.unlock();
         event_locked = false;
@@ -229,7 +231,10 @@ pub const Thread = struct {
         const physical = pmm.alloc(UserStack.size / pmm.page_size, true) orelse return error.OutOfMemory;
         errdefer pmm.free(physical, UserStack.size / pmm.page_size);
         const storage: [*]u8 = @ptrFromInt(physical + vmm.hhdm_offset);
-        const rsp = try UserStack.build(storage[0..UserStack.size], base, argv, environ, aux);
+        const rsp = if (process.linux_state) |state|
+            try UserStack.buildLinux(storage[0..UserStack.size], base, argv, environ, aux, state.stack_random)
+        else
+            try UserStack.build(storage[0..UserStack.size], base, argv, environ, aux);
         try process.addr_space.mmapRange(base, physical, UserStack.size, ubik.PROT.READ | ubik.PROT.WRITE, .{ .TYPE = .PRIVATE, .ANONYMOUS = true });
         // No fallible work remains after VMM takes physical-page ownership.
         thread.user_stack_base = base;
@@ -542,6 +547,7 @@ fn schedHandler(ctx: *arch.Context) callconv(.{ .x86_64_sysv = .{} }) void {
         // The interrupt already switched to IST1. Nothing below may access the
         // outgoing thread after publishing its saved context to another CPU.
         cpu.current_thread = null;
+        cpu.syscall_kernel_rsp = cpu.interrupt_stack;
         cpu.tss.rsp0 = cpu.interrupt_stack;
         cpu.tss.ist2 = cpu.interrupt_stack;
         cpu.tss.ist3 = cpu.interrupt_stack;
@@ -570,6 +576,7 @@ fn schedHandler(ctx: *arch.Context) callconv(.{ .x86_64_sysv = .{} }) void {
             arch.wrmsr(.fs_base, next_thread.fs_base);
             cpu.current_thread = next_thread;
 
+            cpu.syscall_kernel_rsp = next_thread.kernel_stack;
             cpu.tss.rsp0 = next_thread.kernel_stack;
             cpu.tss.ist3 = next_thread.kernel_stack;
             cpu.tss.ist2 = next_thread.pf_stack;

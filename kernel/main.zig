@@ -21,6 +21,10 @@ const TTY = @import("TTY.zig");
 const HeapAllocator = @import("mm/HeapAllocator.zig");
 const lib = @import("lib.zig");
 
+comptime {
+    _ = @import("linux.zig");
+}
+
 pub const SpinLock = lib.SpinLock;
 pub const term = lib.term;
 
@@ -93,7 +97,12 @@ export fn _start() noreturn {
     smp.init();
     time.init();
 
-    const entry = if (kernel_self_test) &@import("tests/guest.zig").run else &main;
+    const entry = if (@import("build_options").linux_test)
+        &@import("tests/linux.zig").run
+    else if (kernel_self_test)
+        &@import("tests/guest.zig").run
+    else
+        &main;
     const kernel_thread = sched.Thread.initKernel(entry, null, 1) catch unreachable;
     if (comptime kernel_self_test) kernel_thread.self_test_cpu = 0;
     sched.enqueue(kernel_thread) catch unreachable;

@@ -1,0 +1,257 @@
+//! Allocation-free Linux environment queries and signal storage, not delivery.
+//! Lock order: signal_lock -> user-memory address-space lock. VFS nodes are pinned.
+const std = @import("std");
+const root = @import("root");
+const ubik = @import("ubik");
+const memory = @import("../user_memory.zig");
+const SignalAction = @import("state.zig").SignalAction;
+
+const path_max = 4096; // Includes the terminating NUL.
+const unmaskable: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
+const supported_action_flags: u64 = 0x04000000 | 0x10000000 | 1 | 2 | 0x40000000 | 0x80000000 | 4;
+
+const LinuxStat = extern struct {
+    dev: u64 = 0,
+    ino: u64 = 0,
+    nlink: u64 = 0,
+    mode: u32 = 0,
+    uid: u32 = 0,
+    gid: u32 = 0,
+    pad: u32 = 0,
+    rdev: u64 = 0,
+    size: i64 = 0,
+    blksize: i64 = 0,
+    blocks: i64 = 0,
+    atime: i64 = 0,
+    atime_nsec: i64 = 0,
+    mtime: i64 = 0,
+    mtime_nsec: i64 = 0,
+    ctime: i64 = 0,
+    ctime_nsec: i64 = 0,
+    unused: [3]i64 = @splat(0),
+};
+
+const Limit = extern struct {
+    current: u64,
+    maximum: u64,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(LinuxStat) == 144);
+    std.debug.assert(@offsetOf(LinuxStat, "mode") == 24);
+    std.debug.assert(@offsetOf(LinuxStat, "rdev") == 40);
+    std.debug.assert(@offsetOf(LinuxStat, "atime") == 72);
+    std.debug.assert(@offsetOf(LinuxStat, "unused") == 120);
+    std.debug.assert(@sizeOf(SignalAction) == 32);
+    std.debug.assert(@sizeOf(Limit) == 16);
+}
+
+fn errno(err: anyerror) i64 {
+    return switch (err) {
+        error.Fault => -14,
+        error.NameTooLong => -36,
+        error.FileNotFound => -2,
+        error.NotDirectory => -20,
+        error.InvalidPath => -22,
+        error.AccessDenied, error.PermissionDenied => -13,
+        error.SymLinkLoop => -40,
+        error.OutOfMemory => -12,
+        error.OperationNotSupported => -95,
+        error.ReadOnlyFileSystem => -30,
+        else => -5,
+    };
+}
+
+/// Resolve lexically against the only supported cwd, '/'. Empty input stays
+/// empty so pathname syscalls can report ENOENT rather than looking up root.
+/// Both input and NUL-terminated output are bounded by 4096 bytes.
+pub fn path(address: u64, buffer: []u8) memory.Error![]const u8 {
+    var source: [path_max]u8 = undefined;
+    const input = try memory.string(address, &source);
+    const capacity = @min(buffer.len, path_max);
+    if (capacity == 0) return error.NameTooLong;
+    if (input.len == 0) {
+        buffer[0] = 0;
+        return buffer[0..0];
+    }
+    if (capacity < 2) return error.NameTooLong;
+    buffer[0] = '/';
+    var used: usize = 1;
+    var components = std.mem.tokenizeScalar(u8, input, '/');
+    while (components.next()) |component| {
+        if (std.mem.eql(u8, component, ".")) continue;
+        if (std.mem.eql(u8, component, "..")) {
+            while (used > 1 and buffer[used - 1] != '/') used -= 1;
+            if (used > 1) used -= 1;
+            continue;
+        }
+        const separator: usize = if (used > 1) 1 else 0;
+        if (component.len + separator >= capacity - used) return error.NameTooLong;
+        if (separator != 0) {
+            buffer[used] = '/';
+            used += 1;
+        }
+        @memcpy(buffer[used..][0..component.len], component);
+        used += component.len;
+    }
+    buffer[used] = 0;
+    return buffer[0..used];
+}
+
+fn statValue(value: ubik.Stat) LinuxStat {
+    return .{
+        .dev = value.dev,
+        .ino = value.ino,
+        .nlink = value.nlink,
+        .mode = value.mode,
+        .uid = value.uid,
+        .gid = value.gid,
+        .rdev = value.rdev,
+        .size = value.size,
+        .blksize = value.blksize,
+        .blocks = @intCast(value.blocks),
+        .atime = value.atim.sec,
+        .atime_nsec = value.atim.nsec,
+        .mtime = value.mtim.sec,
+        .mtime_nsec = value.mtim.nsec,
+        .ctime = value.ctim.sec,
+        .ctime_nsec = value.ctim.nsec,
+    };
+}
+
+pub fn stat(address: u64, out: u64) i64 {
+    var buffer: [path_max]u8 = undefined;
+    const normalized = path(address, &buffer) catch |err| return errno(err);
+    if (normalized.len == 0) return -2;
+    const node = root.vfs.lookup(normalized) catch |err| return errno(err);
+    const value = statValue(node.stat);
+    memory.write(out, std.mem.asBytes(&value)) catch |err| return errno(err);
+    return 0;
+}
+
+pub fn fstat(fd: u64, out: u64) i64 {
+    var value: LinuxStat = undefined;
+    if (fd < 3) {
+        // Serial stdio is a character device, not a terminal with termios.
+        value = .{ .mode = ubik.S.IFCHR | 0o666, .nlink = 1 };
+    } else {
+        const interrupts = root.arch.toggleInterrupts(false);
+        defer _ = root.arch.toggleInterrupts(interrupts);
+        const process = root.sched.currentProcess();
+        process.fds_lock.lock();
+        defer process.fds_lock.unlock();
+        const descriptor = process.fds.get(fd) catch return -9;
+        value = statValue(descriptor.node.stat);
+    }
+    memory.write(out, std.mem.asBytes(&value)) catch |err| return errno(err);
+    return 0;
+}
+
+pub fn uname(out: u64) i64 {
+    var fields: [6][65]u8 = @splat(@splat(0));
+    const names = .{ "Linux", "ubik", "0.1.0-ubik", "Ubik Linux ABI subset", "x86_64", "(none)" };
+    inline for (names, 0..) |name, index| {
+        @memcpy(fields[index][0..name.len], name);
+    }
+    memory.write(out, std.mem.asBytes(&fields)) catch |err| return errno(err);
+    return 0;
+}
+
+pub fn getcwd(out: u64, size: u64) i64 {
+    if (size < 2) return -34;
+    memory.write(out, "/\x00") catch |err| return errno(err);
+    return 2;
+}
+
+fn credentials(real: u64, effective: u64, saved: u64, id: u32) i64 {
+    // Preflight every destination before producing any of the three results.
+    for ([_]u64{ real, effective, saved }) |address| {
+        memory.validate(address, @sizeOf(u32), true) catch |err| return errno(err);
+    }
+    for ([_]u64{ real, effective, saved }) |address| {
+        memory.write(address, std.mem.asBytes(&id)) catch |err| return errno(err);
+    }
+    return 0;
+}
+
+pub fn getresuid(real: u64, effective: u64, saved: u64) i64 {
+    return credentials(real, effective, saved, root.sched.currentProcess().user);
+}
+
+pub fn getresgid(real: u64, effective: u64, saved: u64) i64 {
+    return credentials(real, effective, saved, root.sched.currentProcess().group);
+}
+
+/// Fixed query bounds only; unsupported resources have no invented infinity.
+pub fn prlimit(pid: u64, resource: u64, newptr: u64, oldptr: u64) i64 {
+    const process = root.sched.currentProcess();
+    if (pid != 0 and pid != @as(u64, @intCast(process.id))) return -3;
+    if (newptr != 0) return -1;
+    const bound: u64 = switch (resource) {
+        2 => 64 * 1024 * 1024, // DATA: brk allocation ceiling.
+        3 => @import("../user_stack.zig").size,
+        4 => 0, // CORE: no core dumps.
+        6 => 1024, // NPROC: compatibility bound, not a new enforcement policy.
+        7 => 35, // NOFILE: three serial descriptors plus 32 file slots.
+        9 => 256 * 1024 * 1024, // AS: compatibility bound, not aggregate accounting.
+        else => return -22,
+    };
+    if (oldptr != 0) {
+        const value: Limit = .{ .current = bound, .maximum = bound };
+        memory.write(oldptr, std.mem.asBytes(&value)) catch |err| return errno(err);
+    }
+    return 0;
+}
+
+/// Store-only startup ABI: no pending signals, handlers, or restorer execution.
+pub fn sigaction(signal: u64, newptr: u64, oldptr: u64, size: u64) i64 {
+    if (size != 8 or signal == 0 or signal > 64) return -22;
+    if (newptr != 0 and (signal == 9 or signal == 19)) return -22;
+    const state = root.sched.currentProcess().linux_state.?;
+    const interrupts = root.arch.toggleInterrupts(false);
+    defer _ = root.arch.toggleInterrupts(interrupts);
+    state.signal_lock.lock();
+    defer state.signal_lock.unlock();
+
+    var next: SignalAction = .{};
+    if (newptr != 0) {
+        memory.read(newptr, std.mem.asBytes(&next)) catch |err| return errno(err);
+        if (next.flags & ~supported_action_flags != 0) return -22;
+        next.mask &= ~unmaskable;
+    }
+    if (oldptr != 0) {
+        memory.validate(oldptr, @sizeOf(SignalAction), true) catch |err| return errno(err);
+        const previous = state.actions[@intCast(signal - 1)];
+        memory.write(oldptr, std.mem.asBytes(&previous)) catch |err| return errno(err);
+    }
+    // Copyout precedes commit, including when input and output overlap.
+    if (newptr != 0) state.actions[@intCast(signal - 1)] = next;
+    return 0;
+}
+
+pub fn sigprocmask(how: u64, newptr: u64, oldptr: u64, size: u64) i64 {
+    if (size != 8) return -22;
+    if (newptr != 0 and how > 2) return -22;
+    const state = root.sched.currentProcess().linux_state.?;
+    const interrupts = root.arch.toggleInterrupts(false);
+    defer _ = root.arch.toggleInterrupts(interrupts);
+    state.signal_lock.lock();
+    defer state.signal_lock.unlock();
+
+    var requested: u64 = 0;
+    if (newptr != 0) memory.read(newptr, std.mem.asBytes(&requested)) catch |err| return errno(err);
+    const previous = state.signal_mask;
+    if (oldptr != 0) {
+        memory.validate(oldptr, @sizeOf(u64), true) catch |err| return errno(err);
+        memory.write(oldptr, std.mem.asBytes(&previous)) catch |err| return errno(err);
+    }
+    if (newptr != 0) {
+        state.signal_mask = (switch (how) {
+            0 => previous | requested,
+            1 => previous & ~requested,
+            2 => requested,
+            else => unreachable,
+        }) & ~unmaskable;
+    }
+    return 0;
+}

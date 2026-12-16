@@ -11,6 +11,7 @@ pub const harness = switch (@import("test_options").suite) {
     .fd => @import("tests/host/fd.zig"),
     .user_memory => @import("tests/host/user_memory.zig"),
     .linux_stack => @import("tests/host/linux_stack.zig"),
+    .linux => @import("tests/host/linux.zig"),
 };
 
 comptime {
