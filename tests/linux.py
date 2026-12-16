@@ -21,7 +21,9 @@ def run_guest(command, shell=False):
         (b"UBIK_PROMPT> ", b"linux-regress --spin stop\n"),
         (b"UBIK LINUX foreground stop READY\r\n", b"\x1a"),
         (b"UBIK_PROMPT> ", b"[[ $(jobs -s) == *Stopped* ]] && echo UBIK BASH stop PASS\n"),
-        (b"UBIK_PROMPT> ", b"pid=$(jobs -p %1); bg %1; kill -TERM $pid; wait $pid; [[ $? == 143 ]] && echo UBIK BASH resume PASS\n"),
+        (b"UBIK_PROMPT> ", b"bg %1; fg %1\n"),
+        (b"linux-regress --spin stop\r\n", b"\x03"),
+        (b"UBIK_PROMPT> ", b"[[ $? == 130 ]] && echo UBIK BASH resume PASS\n"),
         (b"UBIK_PROMPT> ", b"exit 0\n"),
     ]
     output = bytearray()
@@ -97,7 +99,7 @@ def main():
         required = [f"UBIK LINUX START cpus={cpus}", "UBIK LINUX entry PASS", "UBIK LINUX NMI PASS",
                     "UBIK LINUX reaped /bin/linux-probe", "UBIK LINUX musl hello",
                     "UBIK LINUX reaped /bin/linux-hello", "UBIK LINUX signals PASS",
-                                        "UBIK LINUX jobs PASS", "UBIK LINUX reaped /bin/linux-regress", "UBIK BASH hello",
+                                        "UBIK LINUX jobs PASS", "UBIK LINUX pipe signals PASS", "UBIK LINUX reaped /bin/linux-regress", "UBIK BASH hello",
                     "UBIK BASH external PASS", "UBIK BASH pipeline",
                     "UBIK BASH pipeline PASS", "UBIK BASH redirection PASS",
                     "UBIK LINUX reaped /bin/bash", "UBIK BASH interactive PASS",

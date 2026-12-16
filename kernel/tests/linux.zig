@@ -103,6 +103,9 @@ pub fn run(_: ?*anyopaque) callconv(.c) void {
         \\    statuses=("${PIPESTATUS[@]}" "$?")
         \\    [[ "${#statuses[@]}" == 3 && "${statuses[0]}" == 1 && "${statuses[1]}" == 0 && "${statuses[2]}" == 1 ]] || exit 23
         \\fi
+        \\printf -v data '%16384s' x || exit 25
+        \\actual=$(printf %s "$data" | cat) || exit 26
+        \\[[ "$actual" == "$data" ]] || exit 27
         \\echo UBIK BASH pipeline PASS || exit 24
         \\printf 'stale trailing data\n' > /tmp/linux-cat-output || exit 30
         \\printf 'first\n' | cat > /tmp/linux-cat-output

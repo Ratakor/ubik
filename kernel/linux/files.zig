@@ -31,6 +31,14 @@ pub fn errno(err: anyerror) i64 {
     });
 }
 
+fn outputError(err: anyerror) i64 {
+    if (err == error.BrokenPipe) {
+        const process = root.sched.currentProcess();
+        _ = @import("signals.zig").post(process.linux_state.?, 13, .{ .pid = process.id, .uid = process.user });
+    }
+    return errno(err);
+}
+
 fn table() *io.Table {
     return &root.sched.currentProcess().linux_state.?.fds;
 }
@@ -70,7 +78,7 @@ pub fn write(fd: u64, address: u64, length: u64) i64 {
     var buffer: [io.max_chunk]u8 = undefined;
     const count: usize = @intCast(@min(length, buffer.len));
     user.read(address, buffer[0..count]) catch |err| return errno(err);
-    return @intCast(file.write(buffer[0..count]) catch |err| return errno(err));
+    return @intCast(file.write(buffer[0..count]) catch |err| return outputError(err));
 }
 
 pub fn writev(fd: u64, address: u64, count: u64) i64 {
@@ -96,14 +104,17 @@ pub fn writev(fd: u64, address: u64, count: u64) i64 {
             user.read(vector.base, buffer[offset..][0..length]) catch |err| return errno(err);
             offset += length;
         }
-        return @intCast(file.write(buffer[0..offset]) catch |err| return errno(err));
+        return @intCast(file.write(buffer[0..offset]) catch |err| return outputError(err));
     }
     for (vectors) |vector| {
         var cursor: u64 = 0;
         while (cursor < vector.length) {
             const length: usize = @intCast(@min(buffer.len, vector.length - cursor));
             user.read(vector.base + cursor, buffer[0..length]) catch |err| return if (written == 0) errno(err) else written;
-            const progress = file.write(buffer[0..length]) catch |err| return if (written == 0) errno(err) else written;
+            const progress = file.write(buffer[0..length]) catch |err| {
+                const code = outputError(err);
+                return if (written == 0) code else written;
+            };
             if (progress == 0) return written;
             cursor += progress;
             written += @intCast(progress);

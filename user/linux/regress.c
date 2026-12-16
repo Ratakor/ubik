@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,5 +89,42 @@ int main(int argc, char **argv) {
     CHECK(kill(child, SIGKILL) == 0);
     CHECK(wait_for(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
     puts("UBIK LINUX jobs PASS");
+    CHECK(pipe(channel) == 0);
+    close(channel[0]);
+    child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(write(channel[1], "!", 1) == -1);
+        _exit(99); /* Default SIGPIPE must terminate before write returns. */
+    }
+    close(channel[1]);
+    CHECK(wait_for(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE);
+    CHECK(signal(SIGPIPE, SIG_IGN) != SIG_ERR);
+    CHECK(pipe(channel) == 0);
+    close(channel[0]);
+    CHECK(write(channel[1], "!", 1) == -1 && errno == EPIPE);
+    close(channel[1]);
+    CHECK(signal(SIGPIPE, SIG_DFL) != SIG_ERR);
+    int ready[2];
+    CHECK(pipe(channel) == 0 && pipe(ready) == 0);
+    child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        close(channel[1]);
+        close(ready[0]);
+        CHECK(write(ready[1], "!", 1) == 1);
+        close(ready[1]);
+        CHECK(read(channel[0], &byte, 1) == -1);
+        _exit(98);
+    }
+    close(channel[0]);
+    close(ready[1]);
+    CHECK(read(ready[0], &byte, 1) == 1);
+    close(ready[0]);
+    for (int i = 0; i < 16; i++) CHECK(sched_yield() == 0);
+    CHECK(kill(child, SIGKILL) == 0);
+    CHECK(wait_for(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    close(channel[1]);
+    puts("UBIK LINUX pipe signals PASS");
     return 0;
 }
