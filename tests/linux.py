@@ -15,6 +15,7 @@ def run_guest(command, shell=False):
     script = [
         (b"UBIK_PROMPT> ", b"echo UBIK BASH interactive PASS\n"),
         (b"UBIK_PROMPT> ", b"printf 'serial pipe\\n' | cat > /tmp/serial-pipe; actual=$(cat /tmp/serial-pipe); [[ $actual == 'serial pipe' ]] && echo UBIK BASH serial pipeline PASS\n"),
+        (b"UBIK_PROMPT> ", b"[[ $(seq 3 | sort -r) == $'3\\n2\\n1' && $(coreutils --coreutils-prog=basename /bin/bash) == bash && $(ls /bin) == *coreutils* ]] && echo UBIK COREUTILS PASS\n"),
         (b"UBIK_PROMPT> ", b"linux-regress --spin interrupt\n"),
         (b"UBIK LINUX foreground interrupt READY\r\n", b"\x03"),
         (b"UBIK_PROMPT> ", b"[[ $? == 130 ]] && echo UBIK BASH interrupt PASS\n"),
@@ -110,6 +111,7 @@ def main():
             required = ["UBIK BASH interactive PASS", "UBIK BASH serial pipeline PASS",
                         "UBIK BASH interrupt PASS", "UBIK BASH stop PASS",
                         "UBIK BASH resume PASS", "UBIK BASH shell exited status=0"]
+        required.append("UBIK COREUTILS PASS")
         # The production image deliberately has no debug-exit success path.
         # Its verified exit marker lets this runner terminate the idle VM.
         status_ok = status in (0, -15) if args.shell else status == 33
