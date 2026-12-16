@@ -97,7 +97,9 @@ export fn _start() noreturn {
     smp.init();
     time.init();
 
-    const entry = if (@import("build_options").linux_test)
+    const entry = if (@import("build_options").linux_shell)
+        &@import("linux/shell.zig").run
+    else if (@import("build_options").linux_test)
         &@import("tests/linux.zig").run
     else if (kernel_self_test)
         &@import("tests/guest.zig").run

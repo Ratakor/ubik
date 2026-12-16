@@ -5,7 +5,7 @@ fn concat(b: *std.Build, slices: []const []const u8) []u8 {
     return std.mem.concat(b.allocator, u8, slices) catch @panic("OOM");
 }
 
-fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimize: std.builtin.OptimizeMode, strip: bool, serial_logging: bool, linux_test: bool) *std.Build.Step.Compile {
+fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimize: std.builtin.OptimizeMode, strip: bool, serial_logging: bool, linux_test: bool, linux_shell: bool) *std.Build.Step.Compile {
     var target_query: std.Target.Query = .{
         .cpu_arch = arch,
         .os_tag = .freestanding,
@@ -49,7 +49,7 @@ fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimi
         .stack_check = false,
     });
     const kernel = b.addExecutable(.{
-        .name = if (linux_test) "kernel-linux.elf" else if (serial_logging) "kernel-boot.elf" else if (self_test) "kernel-self-test.elf" else "kernel.elf",
+        .name = if (linux_shell) "kernel-bash.elf" else if (linux_test) "kernel-linux.elf" else if (serial_logging) "kernel-boot.elf" else if (self_test) "kernel-self-test.elf" else "kernel.elf",
         .root_module = root_module,
         // The interrupt stubs use LLVM inline-assembly constraints.
         .use_llvm = true,
@@ -58,6 +58,7 @@ fn buildKernel(b: *std.Build, self_test: bool, arch: std.Target.Cpu.Arch, optimi
     options.addOption(bool, "self_test", self_test);
     options.addOption(bool, "serial_logging", serial_logging);
     options.addOption(bool, "linux_test", linux_test);
+    options.addOption(bool, "linux_shell", linux_shell);
     kernel.root_module.addOptions("build_options", options);
     kernel.root_module.addImport("limine", limine);
     kernel.root_module.addImport("ubik", ubik);
@@ -362,11 +363,11 @@ pub fn build(b: *std.Build) void {
         .debug, .safe => false,
         .fast, .small => true,
     };
-    const kernel = buildKernel(b, false, cpu_arch, optimize, strip, false, false);
+    const kernel = buildKernel(b, false, cpu_arch, optimize, strip, false, false, false);
     b.installArtifact(kernel);
     buildHostTests(b);
 
-    const test_kernel = buildKernel(b, true, .x86_64, optimize, strip, false, false);
+    const test_kernel = buildKernel(b, true, .x86_64, optimize, strip, false, false, false);
     const test_image = "ubik-self-test-x86_64.iso";
     const test_image_cmd = buildImage(b, test_image, test_kernel, false);
     const test_run = b.addSystemCommand(&.{ "python3", "tests/kernel.py", test_image });
@@ -380,19 +381,33 @@ pub fn build(b: *std.Build) void {
     image_cmd.step.dependOn(b.getInstallStep());
     image_step.dependOn(&image_cmd.step);
     // Exercise the normal entry path with observable logs, including safe builds.
-    const boot_kernel = buildKernel(b, false, cpu_arch, optimize, strip, true, false);
+    const boot_kernel = buildKernel(b, false, cpu_arch, optimize, strip, true, false, false);
     const boot_image = b.fmt("ubik-boot-{s}.iso", .{arch});
     const boot_image_cmd = buildImage(b, boot_image, boot_kernel, false);
     const boot_run = b.addSystemCommand(&.{ "python3", "tests/boot.py", boot_image });
     boot_run.step.dependOn(&boot_image_cmd.step);
     b.step("test-boot", "Boot the production image and verify archive-backed init").dependOn(&boot_run.step);
 
-    const linux_kernel = buildKernel(b, true, .x86_64, optimize, strip, false, true);
+    const linux_kernel = buildKernel(b, true, .x86_64, optimize, strip, false, true, false);
     const linux_image = "ubik-linux-x86_64.iso";
     const linux_image_cmd = buildImage(b, linux_image, linux_kernel, true);
     const linux_run = b.addSystemCommand(&.{ "python3", "tests/linux.py", linux_image });
     linux_run.step.dependOn(&linux_image_cmd.step);
     b.step("test-linux", "Run Linux syscall and static musl/Bash guest milestones").dependOn(&linux_run.step);
+
+    const shell_kernel = buildKernel(b, false, .x86_64, optimize, strip, false, false, true);
+    const shell_image = "ubik-bash-x86_64.iso";
+    const shell_image_cmd = buildImage(b, shell_image, shell_kernel, true);
+    b.step("bash-image", "Build a standalone serial Bash image").dependOn(&shell_image_cmd.step);
+    const shell_test = b.addSystemCommand(&.{ "python3", "tests/linux.py", "--shell", shell_image });
+    shell_test.step.dependOn(&shell_image_cmd.step);
+    b.step("test-bash", "Exercise standalone serial Bash and job control (1/4 CPUs)").dependOn(&shell_test.step);
+    const shell_run = b.addSystemCommand(&.{
+        "qemu-system-x86_64", "-accel", "tcg",      "-M",   "q35",     "-m",    "1G",         "-smp",  "4", "-cpu",   "max",
+        "-display",           "none",   "-monitor", "none", "-serial", "stdio", "-no-reboot", "-boot", "d", "-cdrom", shell_image,
+    });
+    shell_run.step.dependOn(&shell_image_cmd.step);
+    b.step("run-bash", "Boot standalone interactive Bash on serial COM1").dependOn(&shell_run.step);
 
     const run_step = b.step("run", "Run the image with qemu");
     const nodisplay = b.option(bool, "nodisplay", "Disable display for qemu") orelse false;

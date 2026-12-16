@@ -9,7 +9,7 @@ import selectors
 import time
 
 
-def run_guest(command):
+def run_guest(command, shell=False):
     # Wait for each prompt/readiness marker before sending input: boot and
     # TCSETSF may discard input, and the emulated UART has only a small FIFO.
     script = [
@@ -59,6 +59,11 @@ def run_guest(command):
                             step = len(script)
                         else:
                             step += 1
+                if shell and step == len(script) and b"\nUBIK BASH shell exited status=0\n" in output:
+                    guest.terminate()
+                    guest.wait(timeout=5)
+                    output.extend(guest.stdout.read())
+                    return bytes(output), guest.returncode
                 if guest.poll() is not None and not selector.get_map():
                     return bytes(output), guest.returncode
             guest.kill()
@@ -70,9 +75,11 @@ def run_guest(command):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
+    parser.add_argument("--shell", action="store_true", help="Test the standalone non-self-test Bash image")
     args = parser.parse_args()
     iso = args.iso.resolve(strict=True)
-    logs = Path("zig-out/test-linux")
+    label = "test-bash" if args.shell else "test-linux"
+    logs = Path("zig-out") / label
     logs.mkdir(parents=True, exist_ok=True)
     failed = False
     for cpus in (1, 4):
@@ -81,8 +88,8 @@ def main():
                    "-monitor", "none", "-serial", "stdio", "-no-reboot",
                    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
                    "-boot", "d", "-cdrom", str(iso)]
-        print(f"test-linux: {cpus}cpu", flush=True)
-        output, status = run_guest(command)
+        print(f"{label}: {cpus}cpu", flush=True)
+        output, status = run_guest(command, args.shell)
         log = logs / f"{cpus}cpu.log"
         log.write_bytes(output)
         text = output.decode("utf-8", errors="replace")
@@ -97,7 +104,14 @@ def main():
                                         "UBIK BASH serial pipeline PASS", "UBIK BASH interrupt PASS",
                                         "UBIK BASH stop PASS", "UBIK BASH resume PASS",
                                         "UBIK LINUX reaped interactive bash", "UBIK LINUX PASS"]
-        valid = (status == 33 and all(lines.count(marker) == 1 for marker in required)
+        if args.shell:
+            required = ["UBIK BASH interactive PASS", "UBIK BASH serial pipeline PASS",
+                        "UBIK BASH interrupt PASS", "UBIK BASH stop PASS",
+                        "UBIK BASH resume PASS", "UBIK BASH shell exited status=0"]
+        # The production image deliberately has no debug-exit success path.
+        # Its verified exit marker lets this runner terminate the idle VM.
+        status_ok = status in (0, -15) if args.shell else status == 33
+        valid = (status_ok and all(lines.count(marker) == 1 for marker in required)
                  and "Kernel panic:" not in text and "UBIK SELFTEST FAIL" not in text)
         if valid:
             print(f"PASS Linux {cpus}cpu; serial: {log}", flush=True)
